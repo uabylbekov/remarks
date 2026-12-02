@@ -26,7 +26,8 @@ public struct RGB: Codable, Equatable, Sendable {
     /// WCAG relative luminance.
     var luminance: Double {
         func linear(_ value: Double) -> Double {
-            value <= 0.03928 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            let clamped = min(max(value, 0), 1)
+            return clamped <= 0.03928 ? clamped / 12.92 : pow((clamped + 0.055) / 1.055, 2.4)
         }
         return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
     }
@@ -37,11 +38,22 @@ public struct RGB: Codable, Equatable, Sendable {
         return (high + 0.05) / (low + 0.05)
     }
 
-    /// Black or white, whichever yields higher WCAG contrast against this color.
-    public var contrastingForeground: RGB {
+    /// White or black foreground over this color, preferring black in dark appearances and white
+    /// in light appearances whenever the preferred ink meets WCAG 3:1 UI-component contrast.
+    public func contrastingForeground(preferringDark: Bool) -> RGB {
         let white = RGB(hex: 0xFFFFFF)
         let black = RGB(hex: 0x000000)
+        let preferred = preferringDark ? black : white
+        if contrast(with: preferred) >= 3.0 {
+            return preferred
+        }
         return contrast(with: white) >= contrast(with: black) ? white : black
+    }
+
+    /// White when it meets WCAG 3:1 contrast for UI components against this color; otherwise black
+    /// so bright backgrounds (such as Yellow or Amber) stay clearly legible.
+    public var contrastingForeground: RGB {
+        contrastingForeground(preferringDark: false)
     }
 }
 

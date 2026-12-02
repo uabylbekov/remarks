@@ -1,5 +1,7 @@
 import Testing
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import SwiftUI
 import SwiftData
 import RemarksCore
@@ -224,7 +226,10 @@ struct EditorPresentationTests {
         var performed = false
         var inserted = false
         commands.handler = { _ in performed = true }
-        commands.insert = { _ in inserted = true }
+        commands.insert = { _ in
+            inserted = true
+            return true
+        }
         commands.isEditingTableCell = true
         commands.perform(.bold)
         commands.insertBlock("wrong target")
@@ -592,6 +597,152 @@ struct EditorPresentationTests {
         #expect(preview.attachmentID(at: CGPoint(x: rect.midX, y: rect.midY)) == attachment.id)
         let trailingCaret = preview.elementBoundary(at: CGPoint(x: rect.maxX + 4, y: rect.midY))
         #expect(trailingCaret == NSRange(location: (markdown as NSString).length, length: 0))
+    }
+
+    @Test("Inserting an attachment block unmarks active composition and honors read-only or table cell focus")
+    func insertBlockUnmarksCompositionAndHonorsGuards() throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let note = Library(context: store.mainContext).createNote(body: "Hello")
+        try store.mainContext.save()
+
+        let commands = EditorCommands()
+        let session = EditorSession(note: note, commands: commands, rendersMarkdown: false)
+        var editorText = "Hello"
+        var selection = NSRange(location: 5, length: 0)
+        var composing = true
+        var unmarked = false
+
+        session.attach(
+            host: .init(
+                text: { editorText },
+                setText: { editorText = $0 },
+                selection: { selection },
+                isComposing: { composing },
+                unmarkText: {
+                    unmarked = true
+                    composing = false
+                },
+                applyEdit: { edit in
+                    editorText = (editorText as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
+                    selection = edit.selection
+                    return true
+                },
+                undoManager: { nil },
+                applyFont: {},
+                applyBodyStyle: {},
+                setEditable: { _ in },
+                focus: {}
+            ),
+            textLayoutManager: nil
+        )
+        commands.insert = { session.insertBlock($0) }
+
+        let block = "[Doc.pdf](attachment://11111111-1111-1111-1111-111111111111)"
+        #expect(commands.insertBlock(block) == true)
+        #expect(unmarked == true)
+        #expect(editorText.contains(block))
+
+        commands.isEditingTableCell = true
+        #expect(commands.insertBlock("[Blocked.pdf](attachment://22222222-2222-2222-2222-222222222222)") == false)
+        commands.isEditingTableCell = false
+
+        commands.isReadOnly = true
+        #expect(commands.insertBlock("[ReadOnly.pdf](attachment://33333333-3333-3333-3333-333333333333)") == false)
+    }
+
+    @Test("Adding multiple image attachments sequentially while unfocused attaches all of them in order")
+    func addingMultipleImagesSequentiallyAttachesAllInOrder() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let note = Library(context: store.mainContext).createNote(body: "Intro\n")
+        try store.mainContext.save()
+
+        @MainActor
+        final class Box {
+            var commands: EditorCommands?
+        }
+        let box = Box()
+
+        struct Harness: View {
+            let note: Note
+            let box: Box
+            @State private var commands = EditorCommands()
+
+            var body: some View {
+                EditorViewport {
+                    NoteEditor(note: note, commands: commands)
+                }
+                .attachmentPickers(for: note, commands: commands)
+                .onAppear { box.commands = commands }
+            }
+        }
+
+        #if canImport(UIKit)
+        let host = UIHostingController(rootView: Harness(note: note, box: box).modelContainer(store))
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        for _ in 0..<8 where box.commands?.insert == nil {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #else
+        let host = NSHostingView(rootView: Harness(note: note, box: box).modelContainer(store).frame(width: 520, height: 420))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        for _ in 0..<8 where box.commands?.insert == nil {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #endif
+
+        let commands = try #require(box.commands)
+        #expect(commands.insert != nil)
+
+        let cgContext = try #require(CGContext(
+            data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        let pngData = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(pngData, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try #require(cgContext.makeImage()), nil)
+        CGImageDestinationFinalize(dest)
+        let imageData = pngData as Data
+
+        let files = [
+            PastedFile(data: imageData, fileName: "Photo1.png", type: .png),
+            PastedFile(data: imageData, fileName: "Photo2.png", type: .png),
+            PastedFile(data: imageData, fileName: "Photo3.png", type: .png),
+        ]
+        commands.pasted(files)
+
+        for _ in 0..<25 where (note.attachments ?? []).count < 3 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let attachments = note.attachments ?? []
+        #expect(attachments.count == 3)
+        let first = try #require(attachments.first { $0.fileName == "Photo1.png" })
+        let second = try #require(attachments.first { $0.fileName == "Photo2.png" })
+        let third = try #require(attachments.first { $0.fileName == "Photo3.png" })
+        let m1 = AttachmentStore.markdown(for: first)
+        let m2 = AttachmentStore.markdown(for: second)
+        let m3 = AttachmentStore.markdown(for: third)
+        #expect(note.body.contains(m1))
+        #expect(note.body.contains(m2))
+        #expect(note.body.contains(m3))
+        let r1 = try #require(note.body.range(of: m1))
+        let r2 = try #require(note.body.range(of: m2))
+        let r3 = try #require(note.body.range(of: m3))
+        #expect(r1.lowerBound < r2.lowerBound)
+        #expect(r2.lowerBound < r3.lowerBound)
     }
 
     #if canImport(UIKit)
@@ -1074,6 +1225,104 @@ struct EditorPresentationTests {
         #expect(remaining.allSatisfy { $0.deletedAt == nil })
     }
     #endif
+
+    @Test("Checklist checkmark uses white ink in light mode, black ink in dark mode, and switches when contrast requires it")
+    func checklistCheckmarkContrastsWithAccentFill() throws {
+        #if canImport(UIKit)
+        let navy = UIColor(red: 10.0 / 255.0, green: 48.0 / 255.0, blue: 105.0 / 255.0, alpha: 1)
+
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            let blueFg = EditorTheme.contrastingForeground(over: .systemBlue)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            #expect(blueFg.getRed(&r, green: &g, blue: &b, alpha: &a))
+            #expect(r == 1 && g == 1 && b == 1)
+
+            let yellowFg = EditorTheme.contrastingForeground(over: .systemYellow)
+            #expect(yellowFg.getRed(&r, green: &g, blue: &b, alpha: &a))
+            #expect(r == 0 && g == 0 && b == 0)
+        }
+
+        UITraitCollection(userInterfaceStyle: .dark).performAsCurrent {
+            let blueFg = EditorTheme.contrastingForeground(over: .systemBlue)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            #expect(blueFg.getRed(&r, green: &g, blue: &b, alpha: &a))
+            #expect(r == 0 && g == 0 && b == 0)
+
+            let navyFg = EditorTheme.contrastingForeground(over: navy)
+            #expect(navyFg.getRed(&r, green: &g, blue: &b, alpha: &a))
+            #expect(r == 1 && g == 1 && b == 1)
+        }
+
+        let (storage, preview) = fixture("- [x] Done")
+        defer { withExtendedLifetime(preview) {} }
+        let manager = try #require(storage.textLayoutManagers.first)
+        manager.ensureLayout(for: storage.documentRange)
+        var checklistFragment: ChecklistFragment?
+        manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+            if let checklist = fragment as? ChecklistFragment {
+                checklistFragment = checklist
+                return false
+            }
+            return true
+        }
+        let fragment = try #require(checklistFragment)
+        let box = fragment.checkboxBounds
+        let width = Int(ceil(max(box.maxX, fragment.layoutFragmentFrame.maxX))) + 16
+        let height = Int(ceil(max(box.maxY, fragment.layoutFragmentFrame.maxY))) + 16
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
+
+        func checkmarkStrokePixel(in style: UIUserInterfaceStyle) throws -> (UInt8, UInt8, UInt8) {
+            let image = renderer.image { rendererContext in
+                UITraitCollection(userInterfaceStyle: style).performAsCurrent {
+                    (style == .dark ? UIColor.black : UIColor.white).setFill()
+                    rendererContext.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                    fragment.draw(at: fragment.layoutFragmentFrame.origin, in: rendererContext.cgContext)
+                }
+            }
+            let cgImage = try #require(image.cgImage)
+            let bytesPerRow = width * 4
+            var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+            let bitmap = try #require(CGContext(
+                data: &pixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            bitmap.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            let px = Int(round(box.minX + box.width * 0.43))
+            let py = Int(round(box.minY + box.width * 0.71))
+            let offset = (py * width + px) * 4
+            return (pixels[offset], pixels[offset + 1], pixels[offset + 2])
+        }
+
+        let lightPixel = try checkmarkStrokePixel(in: .light)
+        #expect(lightPixel.0 > 200 && lightPixel.1 > 200 && lightPixel.2 > 200)
+
+        let darkPixel = try checkmarkStrokePixel(in: .dark)
+        #expect(darkPixel.0 < 55 && darkPixel.1 < 55 && darkPixel.2 < 55)
+        #else
+        let navy = NSColor(srgbRed: 10.0 / 255.0, green: 48.0 / 255.0, blue: 105.0 / 255.0, alpha: 1)
+        NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+            let blueFg = EditorTheme.contrastingForeground(over: .systemBlue).usingColorSpace(.sRGB)
+            #expect(blueFg?.redComponent == 1 && blueFg?.greenComponent == 1 && blueFg?.blueComponent == 1)
+            let yellowFg = EditorTheme.contrastingForeground(over: .systemYellow).usingColorSpace(.sRGB)
+            #expect(yellowFg?.redComponent == 0 && yellowFg?.greenComponent == 0 && yellowFg?.blueComponent == 0)
+        }
+        NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance {
+            let blueFg = EditorTheme.contrastingForeground(over: .systemBlue).usingColorSpace(.sRGB)
+            #expect(blueFg?.redComponent == 0 && blueFg?.greenComponent == 0 && blueFg?.blueComponent == 0)
+            let navyFg = EditorTheme.contrastingForeground(over: navy).usingColorSpace(.sRGB)
+            #expect(navyFg?.redComponent == 1 && navyFg?.greenComponent == 1 && navyFg?.blueComponent == 1)
+        }
+        #endif
+    }
 }
 
 #if os(macOS)
@@ -1531,6 +1780,133 @@ struct DesktopBehaviorTests {
         #expect(afterFolderSwitch.count == 2)
         #expect(afterFolderSwitch.allSatisfy { $0.deletedAt == nil })
         _ = personal
+    }
+
+    @Test("Dragging a file URL or image onto macOS NoteEditor attaches it even when isRichText is false")
+    func draggingFileAndImageIntoMacEditorAttachesEvenWhenPlainText() async throws {
+        final class TestDraggingInfo: NSObject, NSDraggingInfo {
+            let draggingPasteboard: NSPasteboard
+            let draggingDestinationWindow: NSWindow?
+            let draggingLocation: NSPoint
+
+            init(pasteboard: NSPasteboard, window: NSWindow, location: NSPoint) {
+                self.draggingPasteboard = pasteboard
+                self.draggingDestinationWindow = window
+                self.draggingLocation = location
+            }
+
+            var draggingSourceOperationMask: NSDragOperation { .copy }
+            var draggedImage: NSImage? { nil }
+            var draggedImageLocation: NSPoint { .zero }
+            var draggingSource: Any? { nil }
+            var draggingSequenceNumber: Int { 1 }
+            func slideDraggedImage(to screenPoint: NSPoint) {}
+            override func namesOfPromisedFilesDropped(atDestination dropDestination: URL) -> [String]? { nil }
+            var animatesToDestination: Bool {
+                get { false }
+                set {}
+            }
+            var numberOfValidItemsForDrop: Int {
+                get { 1 }
+                set {}
+            }
+            var draggingFormation: NSDraggingFormation {
+                get { .default }
+                set {}
+            }
+            var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+            func resetSpringLoading() {}
+            func enumerateDraggingItems(
+                options enumOpts: NSDraggingItemEnumerationOptions,
+                for view: NSView?,
+                classes classArray: [AnyClass],
+                searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+            ) {}
+        }
+
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let note = Library(context: store.mainContext).createNote(body: "Start\n")
+        try store.mainContext.save()
+
+        struct Harness: View {
+            let note: Note
+            @State private var commands = EditorCommands()
+            var body: some View {
+                EditorViewport {
+                    NoteEditor(note: note, commands: commands)
+                }
+                .attachmentPickers(for: note, commands: commands)
+                .frame(width: 520, height: 420)
+            }
+        }
+
+        let host = NSHostingView(rootView: Harness(note: note).modelContainer(store))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        for _ in 0..<8 {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+        }
+
+        let textView = try #require(find(MarkdownNSTextView.self, in: host).first)
+        #expect(textView.isRichText == false)
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemarksDrag-\(UUID().uuidString).txt")
+        try Data("dropped payload".utf8).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let fileBoard = NSPasteboard.withUniqueName()
+        defer { fileBoard.releaseGlobally() }
+        fileBoard.writeObjects([tempFile as NSURL])
+
+        let dropPoint = textView.convert(NSPoint(x: 40, y: 20), to: nil)
+        let fileDrag = TestDraggingInfo(pasteboard: fileBoard, window: window, location: dropPoint)
+        #expect(textView.draggingEntered(fileDrag) == .copy)
+        #expect(textView.prepareForDragOperation(fileDrag) == true)
+        #expect(textView.performDragOperation(fileDrag) == true)
+
+        for _ in 0..<25 where (note.attachments ?? []).isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let fileAttachment = try #require(note.attachments?.first { $0.fileName == tempFile.lastPathComponent })
+        let expectedFileMarkdown = AttachmentStore.markdown(for: fileAttachment)
+        #expect(textView.string.contains(expectedFileMarkdown))
+        #expect(note.body.contains(expectedFileMarkdown))
+
+        // Also verify dragging raw PNG data without a file URL works when isRichText is false.
+        let context = try #require(CGContext(
+            data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        let imageData = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(imageData, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try #require(context.makeImage()), nil)
+        CGImageDestinationFinalize(dest)
+
+        let imageBoard = NSPasteboard.withUniqueName()
+        defer { imageBoard.releaseGlobally() }
+        imageBoard.declareTypes([.png], owner: nil)
+        imageBoard.setData(imageData as Data, forType: .png)
+
+        let imageDrag = TestDraggingInfo(pasteboard: imageBoard, window: window, location: dropPoint)
+        #expect(textView.draggingEntered(imageDrag) == .copy)
+        #expect(textView.prepareForDragOperation(imageDrag) == true)
+        #expect(textView.performDragOperation(imageDrag) == true)
+
+        for _ in 0..<25 where (note.attachments ?? []).count < 2 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let imageAttachment = try #require(note.attachments?.first { $0.id != fileAttachment.id })
+        let expectedImageMarkdown = AttachmentStore.markdown(for: imageAttachment)
+        #expect(textView.string.contains(expectedImageMarkdown))
+        #expect(note.body.contains(expectedImageMarkdown))
     }
 }
 #endif

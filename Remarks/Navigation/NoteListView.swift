@@ -141,11 +141,11 @@ private struct NoteResultsList: View {
     @Query private var untitled: [Note]
     @State private var tagTarget: Note?
     @State private var exportRequest: NoteExportRequest?
-    @State private var deleteForeverNoteID: UUID?
     @State private var confirmsEmptyTrash = false
     @State private var errorMessage: String?
     @State private var now = Date.now
     #if os(macOS)
+    @State private var deleteForeverNoteID: UUID?
     @State private var settledScope: NoteScope?
     #endif
 
@@ -324,6 +324,21 @@ private struct NoteResultsList: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button("Empty Recently Deleted", systemImage: "trash.slash") { confirmsEmptyTrash = true }
                         .disabled(pinned.isEmpty && unpinned.isEmpty && !hasDeletedFolders)
+                        // On the button that asks, so the system anchors the dialog to it.
+                        .confirmationDialog("Delete all notes and folders in Recently Deleted forever?", isPresented: $confirmsEmptyTrash, titleVisibility: .visible) {
+                            Button("Delete Forever", role: .destructive) {
+                                selectedNoteID = nil
+                                do {
+                                    _ = try library.emptyTrash()
+                                    try context.save()
+                                } catch {
+                                    context.rollback()
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                        } message: {
+                            Text("These items can’t be recovered.")
+                        }
                 }
             } else {
                 #if os(macOS)
@@ -350,25 +365,6 @@ private struct NoteResultsList: View {
         .overlay { NoteListEmptyState(isEmpty: results.isEmpty, isSearching: isSearching, searchText: searchText, scope: scope) }
         .newTagPrompt(for: $tagTarget)
         .noteExport(for: $exportRequest)
-        .deleteForeverConfirmation(for: $deleteForeverNoteID) { deletedID in
-            if selectedNoteID == deletedID {
-                selectedNoteID = nil
-            }
-        }
-        .confirmationDialog("Delete all notes and folders in Recently Deleted forever?", isPresented: $confirmsEmptyTrash, titleVisibility: .visible) {
-            Button("Delete Forever", role: .destructive) {
-                selectedNoteID = nil
-                do {
-                    _ = try library.emptyTrash()
-                    try context.save()
-                } catch {
-                    context.rollback()
-                    errorMessage = error.localizedDescription
-                }
-            }
-        } message: {
-            Text("These items can’t be recovered.")
-        }
         .alert("Unable to Complete Action", item: $errorMessage) { _ in
             Button("OK", role: .cancel) {}
         } message: { message in
@@ -392,6 +388,12 @@ private struct NoteResultsList: View {
                 } else {
                     trash(note)
                 }
+            }
+        }
+        // Fallback sheet for keyboard Delete when the selected row is offscreen; pointer actions anchor on the row itself.
+        .deleteForeverConfirmation(for: $deleteForeverNoteID) { deletedID in
+            if selectedNoteID == deletedID {
+                selectedNoteID = nil
             }
         }
         #endif
@@ -463,7 +465,11 @@ private struct NoteResultsList: View {
             onRestore: { note in perform { library.restore(note) } },
             onTogglePin: { note in perform { note.setPinned(!note.isPinned) } },
             onTrash: trash,
-            onDeleteForever: { deleteForeverNoteID = item.id },
+            onWillDeleteForever: { deletedID in
+                if selectedNoteID == deletedID {
+                    selectedNoteID = nil
+                }
+            },
             onNewTag: { tagTarget = $0 },
             onExport: { exportRequest = NoteExportRequest(note: $0, format: $1) },
             onError: { errorMessage = $0 }
@@ -778,10 +784,12 @@ private struct NoteListRow: View {
     let onRestore: (Note) -> Void
     let onTogglePin: (Note) -> Void
     let onTrash: (Note) -> Void
-    let onDeleteForever: () -> Void
+    let onWillDeleteForever: (UUID) -> Void
     let onNewTag: (Note) -> Void
     let onExport: (Note, NoteExportFormat) -> Void
     let onError: (String) -> Void
+
+    @State private var deleteForeverNoteID: UUID?
 
     var body: some View {
         let note = item.note
@@ -797,8 +805,6 @@ private struct NoteListRow: View {
                 showsDeletedDate: showsDeletedDate
             )
         }
-        // The date headings already group the notes, so no lines between rows, as in Apple Notes.
-        .listRowSeparator(.hidden)
         // Dragged onto a folder, tag, or Recently Deleted in the sidebar. A deleted note cannot be filed, so it is not dragged.
         .modifier(DragsNote(id: item.id, isEnabled: !isTrashed))
         .swipeActions(edge: .leading) {
@@ -818,7 +824,7 @@ private struct NoteListRow: View {
             if isTrashed {
                 // Not `.destructive`: that makes the list remove the row at once, but the note only goes after the
                 // confirmation, so the row count would be wrong when the deletion lands.
-                Button("Delete", systemImage: "trash", action: onDeleteForever)
+                Button("Delete", systemImage: "trash") { deleteForeverNoteID = item.id }
                     .tint(.red)
                     .labelStyle(.iconOnly)
             } else if isLive {
@@ -832,11 +838,13 @@ private struct NoteListRow: View {
                     note: note,
                     onNewTag: { onNewTag(note) },
                     onExport: { onExport(note, $0) },
-                    onDeleteForever: onDeleteForever,
+                    onDeleteForever: { deleteForeverNoteID = item.id },
                     onError: onError
                 )
             }
         }
+        // On the row, not the list: the system anchors the popover to the view it is attached to.
+        .deleteForeverConfirmation(for: $deleteForeverNoteID, onWillDelete: onWillDeleteForever)
     }
 }
 

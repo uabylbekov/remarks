@@ -26,7 +26,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -65,7 +65,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   256,
                   -227.79000000000008
@@ -85,7 +85,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -115,7 +115,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   190,
                   -227.78999999999996
@@ -135,7 +135,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -165,7 +165,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   127,
                   -227.79000000000002
@@ -185,7 +185,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -215,7 +215,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   62,
                   -227.78999999999996
@@ -235,7 +235,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -265,7 +265,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   -0.21000000000003638,
                   -227.78999999999996
@@ -285,7 +285,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -315,7 +315,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   -189,
                   -227.78999999999996
@@ -335,7 +335,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -365,7 +365,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   -256.18499999999995,
                   -227.78999999999996
@@ -385,7 +385,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -415,7 +415,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   -127.625,
                   -227.78999999999996
@@ -435,7 +435,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -465,7 +465,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   -319,
                   -227.78999999999996
@@ -485,7 +485,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -515,7 +515,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   -451,
                   -227.78999999999996
@@ -535,7 +535,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -565,7 +565,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   -385,
                   -227.78999999999996
@@ -585,7 +585,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -615,7 +615,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   -66,
                   -227.78999999999996
@@ -635,7 +635,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -665,7 +665,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   318,
                   -227.78999999999996
@@ -685,7 +685,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -715,7 +715,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   451,
                   -227.79000000000008
@@ -735,7 +735,7 @@
             {
               "appearance" : "dark",
               "value" : {
-                "solid" : "display-p3:0.36670,0.36670,0.36670,1.00000"
+                "solid" : "display-p3:0.42651,0.42651,0.42651,1.00000"
               }
             },
             {
@@ -766,7 +766,7 @@
             {
               "idiom" : "square",
               "value" : {
-                "scale" : 0.04,
+                "scale" : 0.05,
                 "translation-in-points" : [
                   383,
                   -227.79000000000008

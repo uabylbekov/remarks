@@ -14,7 +14,7 @@ enum AttachmentSource {
 }
 
 /// A file or picture taken from the clipboard, waiting to become an attachment.
-struct PastedFile {
+struct PastedFile: Sendable {
     let data: Data
     let fileName: String
     let type: UTType
@@ -60,10 +60,26 @@ final class AttachmentCatalog {
     /// Attachments whose image payload failed to decode; cleared if new data arrives so we never retry in a loop.
     private var failedIDs: Set<UUID> = []
     private var decodeTasks: [UUID: Task<Void, Never>] = [:]
+    /// The longest side each cached image was made for.
+    private var decodedPixels: [UUID: Int] = [:]
     /// Called on the main actor when a background thumbnail decode finishes, so the editor redraws the image.
     var onImageDecoded: ((UUID) -> Void)?
-    /// The longest side of the cached copy. Enough for a wide text column on a Retina display.
+    /// The longest side of the cached copy when the drawn size is not known. Enough for a wide text column on a Retina display.
     private static let thumbnailPixels = 1600
+
+    /// The longest side, in pixels, to cache a photo at: the size it is drawn at, so that drawing it scales nothing. Never
+    /// more than the photo has, or `thumbnailPixels`.
+    static func thumbnailPixels(for pixelSize: CGSize, columnWidth: CGFloat, scale: CGFloat) -> Int {
+        let effectiveScale = scale > 0 ? scale : 2
+        let area = CGSize(width: columnWidth, height: AttachmentElement.reservedImageHeight(forPixelSize: pixelSize))
+        let photo = AttachmentDisplay(id: UUID(), isImage: true, fileName: "", byteCount: 0,
+                                      pixelSize: pixelSize, image: nil, hasData: true)
+        let drawn = AttachmentFragment.displaySize(in: area, display: photo)
+        var pixels = Int((max(drawn.width, drawn.height) * effectiveScale).rounded())
+        let own = Int(max(pixelSize.width, pixelSize.height))
+        if own > 0 { pixels = min(pixels, own) }
+        return min(max(pixels, 1), thumbnailPixels)
+    }
 
     init(note: @escaping () -> Note) {
         self.note = note
@@ -104,6 +120,7 @@ final class AttachmentCatalog {
             decodeTasks.removeValue(forKey: id)?.cancel()
             inFlight.remove(id)
             failedIDs.remove(id)
+            decodedPixels.removeValue(forKey: id)
         }
         snapshot = next
         snapshotSignature = signature
@@ -114,18 +131,27 @@ final class AttachmentCatalog {
         decodeTasks.removeAll()
         inFlight.removeAll()
         failedIDs.removeAll()
+        decodedPixels.removeAll()
         images.removeAllObjects()
         snapshot.removeAll()
         snapshotNoteID = nil
         snapshotSignature = nil
     }
 
-    func display(for id: UUID) -> AttachmentDisplay? {
+    /// `columnWidth` and `scale` say how large a picture is drawn, so it is cached at that size. A cached picture of
+    /// another size stays on screen until the right one is ready.
+    func display(for id: UUID, columnWidth: CGFloat? = nil, scale: CGFloat = 2) -> AttachmentDisplay? {
         if snapshotSignature == nil { refreshSnapshot() }
         guard let entry = snapshot[id] else { return nil }
         let cached = images.object(forKey: id as NSUUID)
-        if cached == nil, entry.hasData, !inFlight.contains(id), !failedIDs.contains(id) {
-            scheduleDecode(for: id)
+        var wanted = Self.thumbnailPixels
+        if entry.isImage, let columnWidth, columnWidth > 0, columnWidth < 100_000, entry.pixelSize.width > 0, entry.pixelSize.height > 0 {
+            wanted = Self.thumbnailPixels(for: entry.pixelSize, columnWidth: columnWidth, scale: scale)
+        }
+        // A few pixels either way is not worth decoding again. Document previews have one fixed size.
+        let isRightSize = !entry.isImage || (decodedPixels[id].map { abs($0 - wanted) <= max(8, $0 / 20) } ?? false)
+        if (cached == nil || !isRightSize), entry.hasData, !inFlight.contains(id), !failedIDs.contains(id) {
+            scheduleDecode(for: id, maxPixels: wanted)
         }
         return AttachmentDisplay(
             id: id,
@@ -138,7 +164,7 @@ final class AttachmentCatalog {
         )
     }
 
-    private func scheduleDecode(for id: UUID) {
+    private func scheduleDecode(for id: UUID, maxPixels: Int) {
         guard let attachment = attachment(with: id), let data = attachment.data else { return }
         let isImage = AttachmentStore.isImage(attachment)
         let fileName = attachment.fileName
@@ -149,7 +175,6 @@ final class AttachmentCatalog {
             return
         }
         inFlight.insert(id)
-        let maxPixels = Self.thumbnailPixels
         decodeTasks[id] = Task { [weak self] in
             let decoded: CGImage?
             if isImage {
@@ -169,6 +194,7 @@ final class AttachmentCatalog {
             }
             let cost = decoded.width * decoded.height * 4
             self.images.setObject(decoded, forKey: id as NSUUID, cost: cost)
+            self.decodedPixels[id] = maxPixels
             self.onImageDecoded?(id)
         }
     }
@@ -193,14 +219,31 @@ final class AttachmentCatalog {
         return hasher.finalize()
     }
 
-    private nonisolated static func decode(_ data: Data, maxPixels: Int) -> CGImage? {
+    nonisolated static func decode(_ data: Data, maxPixels: Int) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
         ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return drawingFormat(of: thumbnail) ?? thumbnail
+    }
+
+    /// Redraws the thumbnail once into 8-bit Display P3, the format the text layer draws in. Left in the photo's own
+    /// depth and color space, every scroll frame converted it again on the main thread (see the Animation Hitches trace).
+    private nonisolated static func drawingFormat(of image: CGImage) -> CGImage? {
+        let alphaInfo: CGImageAlphaInfo = switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: .noneSkipFirst
+        default: .premultipliedFirst
+        }
+        guard let space = CGColorSpace(name: CGColorSpace.displayP3),
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space,
+                                      bitmapInfo: alphaInfo.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return context.makeImage()
     }
 }
 

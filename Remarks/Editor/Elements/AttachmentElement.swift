@@ -10,6 +10,12 @@ struct AttachmentElement: MarkdownElement {
     /// The tallest a picture is drawn, in points.
     private static let maxImageHeight: CGFloat = 280
 
+    /// The height a picture's line reserves, in points. Pixels are shown at half size, which is how a Retina screen
+    /// shows them, up to a maximum height.
+    @MainActor
+    static func reservedImageHeight(forPixelSize pixelSize: CGSize) -> CGFloat {
+        min(maxImageHeight, max(AttachmentFragment.chipHeight, pixelSize.height / 2))
+    }
 
     func style(_ paragraph: NSMutableAttributedString, line: ElementLine, services: ElementServices) -> Bool {
         guard case .attachment(let attachment) = line.block.kind else { return false }
@@ -18,8 +24,7 @@ struct AttachmentElement: MarkdownElement {
 
         var height = AttachmentFragment.chipHeight
         if attachment.isImage, let display, display.isImage, display.pixelSize.height > 0 {
-            // Pixels are shown at half size, which is how a Retina screen shows them, up to a maximum height.
-            height = min(Self.maxImageHeight, max(AttachmentFragment.chipHeight, display.pixelSize.height / 2))
+            height = Self.reservedImageHeight(forPixelSize: display.pixelSize)
         }
         // A picture that has not arrived yet is a chip, so the card, the line, and the caret all measure the same.
 

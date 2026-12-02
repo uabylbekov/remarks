@@ -87,45 +87,54 @@ private struct NoteExportModifier: ViewModifier {
             .onChange(of: request) { _, request in
                 if let request { begin(request) }
             }
-            .fileExporter(
-                isPresented: $isPresented,
-                document: document,
-                contentType: .folder,
-                defaultFilename: document?.exported.name ?? "Note"
-            ) { result in
-                if case .failure(let error) = result { errorMessage = error.localizedDescription }
-            }
             .onChange(of: isPresented) { _, isPresented in
                 guard !isPresented else { return }
                 request = nil
                 document = nil
-            }
-            .confirmationDialog(
-                "Some Attachments Aren’t Available",
-                isPresented: $asksAboutMissingAttachments,
-                titleVisibility: .visible
-            ) {
-                Button("Export Without Them") {
-                    document = documentMissingAttachments
-                    documentMissingAttachments = nil
-                    isPresented = true
-                }
-                Button("Cancel", role: .cancel) {
-                    documentMissingAttachments = nil
-                    request = nil
-                }
-            } message: {
-                Text("Some attachments aren’t on this device yet. They may still be downloading from iCloud. You can export the note without them, or wait and try again.")
             }
             .onChange(of: asksAboutMissingAttachments) { _, asking in
                 guard !asking, !isPresented else { return }
                 documentMissingAttachments = nil
                 request = nil
             }
-            .alert("Couldn’t Export the Note", item: $errorMessage) { _ in
-                Button("OK", role: .cancel) {}
-            } message: { message in
-                Text(message)
+            .background {
+                ZStack {
+                    Color.clear
+                        .fileExporter(
+                            isPresented: $isPresented,
+                            document: document,
+                            contentType: .folder,
+                            defaultFilename: document?.exported.name ?? "Note"
+                        ) { result in
+                            if case .failure(let error) = result { errorMessage = error.localizedDescription }
+                        }
+                    Color.clear
+                        .confirmationDialog(
+                            "Some Attachments Aren’t Available",
+                            isPresented: $asksAboutMissingAttachments,
+                            titleVisibility: .visible
+                        ) {
+                            Button("Export Without Them") {
+                                document = documentMissingAttachments
+                                documentMissingAttachments = nil
+                                isPresented = true
+                            }
+                            Button("Cancel", role: .cancel) {
+                                documentMissingAttachments = nil
+                                request = nil
+                            }
+                        } message: {
+                            Text("Some attachments aren’t on this device yet. They may still be downloading from iCloud. You can export the note without them, or wait and try again.")
+                        }
+                    Color.clear
+                        .alert("Couldn’t Export the Note", item: $errorMessage) { _ in
+                            Button("OK", role: .cancel) {}
+                        } message: { message in
+                            Text(message)
+                        }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
     }
 

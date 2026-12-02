@@ -52,21 +52,30 @@ struct EditorContainer: View {
                         onError: { errorMessage = $0 }
                     )
                 }
+                // On the menu that asks, so the system anchors the dialog to it.
+                .deleteForeverConfirmation(for: $deleteForeverNoteID) { _ in onDelete() }
             }
         }
         .focusedSceneValue(\.editorCommands, commands)
         .attachmentPickers(for: note, commands: commands)
         .newTagPrompt(for: $tagTarget)
         .noteExport(for: $exportRequest)
-        .deleteForeverConfirmation(for: $deleteForeverNoteID) { _ in onDelete() }
-        .quickLookPreview($previewURL)
         .onDisappear {
             previewTask?.cancel()
             previewTask = nil
         }
-        .alert("Unable to Complete Action", item: $errorMessage) { _ in
-            Button("OK", role: .cancel) {}
-        } message: { Text(verbatim: $0) }
+        .background {
+            ZStack {
+                Color.clear
+                    .quickLookPreview($previewURL)
+                Color.clear
+                    .alert("Unable to Complete Action", item: $errorMessage) { _ in
+                        Button("OK", role: .cancel) {}
+                    } message: { Text(verbatim: $0) }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
     }
 
     private func openAttachment(_ attachment: RemarksCore.Attachment) {

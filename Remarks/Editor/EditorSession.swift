@@ -13,6 +13,7 @@ final class EditorSession {
         let setText: (String) -> Void
         let selection: () -> NSRange
         let isComposing: () -> Bool
+        var unmarkText: () -> Void = {}
         let applyEdit: (TextEdit) -> Bool
         let undoManager: () -> UndoManager?
         let applyFont: () -> Void
@@ -20,6 +21,8 @@ final class EditorSession {
         let setEditable: (Bool) -> Void
         /// Puts the caret in the editor, for a new empty note.
         let focus: () -> Void
+        /// Pixels per point of the screen the editor is on, so pictures are cached at the size they are drawn at.
+        var displayScale: () -> CGFloat = { 2 }
     }
 
     /// How long typing must pause before pending edits are persisted.
@@ -127,7 +130,11 @@ final class EditorSession {
               let contentStorage = layoutManager.textContentManager as? NSTextContentStorage else { return }
         let controller = LivePreviewController(contentStorage: contentStorage, layoutManager: layoutManager)
         controller.colorScheme = colorScheme ?? .light
-        controller.attachmentProvider = { [weak self] in self?.catalog.display(for: $0) }
+        controller.attachmentProvider = { [weak self, weak controller] id in
+            guard let self, let controller else { return nil }
+            return self.catalog.display(for: id, columnWidth: controller.textContainerWidth - 2 * controller.linePadding,
+                                        scale: self.host?.displayScale() ?? 2)
+        }
         controller.isComposing = { [weak self] in self?.host?.isComposing() ?? false }
         preview = controller
     }
@@ -257,10 +264,12 @@ final class EditorSession {
     }
 
     /// Inserts a standalone Markdown block (e.g. an attachment or table), refreshing attachment metadata first.
-    func insertBlock(_ markdown: String) {
-        guard isEditable, commands?.isEditingTableCell != true, let host else { return }
+    @discardableResult
+    func insertBlock(_ markdown: String) -> Bool {
+        guard isEditable, commands?.isEditingTableCell != true, let host else { return false }
+        if host.isComposing() { host.unmarkText() }
         refreshAttachmentsIfChanged()
-        apply(MarkdownEditing.insertBlock(markdown, in: host.text(), selection: host.selection()))
+        return apply(MarkdownEditing.insertBlock(markdown, in: host.text(), selection: host.selection()))
     }
 
     /// Handles a native selection change with re-entrancy protection while snapping the caret out of hidden marks.

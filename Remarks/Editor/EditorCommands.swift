@@ -9,7 +9,7 @@ final class EditorCommands {
     // Plain hooks the editor sets for itself. Nothing watches them.
     @ObservationIgnored var handler: ((MarkdownCommand) -> Void)?
     /// Puts Markdown on its own line at the caret. Used to insert an attachment.
-    @ObservationIgnored var insert: ((String) -> Void)?
+    @ObservationIgnored var insert: ((String) -> Bool)?
 
     // State the screen around the editor watches (`AttachmentPickers`), instead of closures it has to install.
     /// Set when the user asks to add an attachment from a source. The screen shows the picker and clears it.
@@ -38,9 +38,10 @@ final class EditorCommands {
         guard !isReadOnly else { return }
         pastedFileURLs += fileURLs
     }
-    func insertBlock(_ markdown: String) {
-        guard !isEditingTableCell, !isReadOnly else { return }
-        insert?(markdown)
+    @discardableResult
+    func insertBlock(_ markdown: String) -> Bool {
+        guard !isEditingTableCell, !isReadOnly else { return false }
+        return insert?(markdown) ?? false
     }
     func attach(from source: AttachmentSource) {
         guard !isEditingTableCell, !isReadOnly else { return }

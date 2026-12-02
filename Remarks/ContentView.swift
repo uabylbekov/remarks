@@ -99,7 +99,7 @@ struct ContentView: View {
                         scope: scope,
                         selectedNoteID: $selectedNoteID,
                         onWillCreateNote: { settleDraftNote(ifMatching: draft?.id) },
-                        onCreatedNote: { draft = DraftNote(id: $0, scope: scope ?? .all) }
+                        onCreatedNote: { draft = DraftNote(id: $0, scope: scope) }
                     )
                     .id(scope)
                 } else {

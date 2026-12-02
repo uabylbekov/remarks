@@ -267,17 +267,20 @@ enum EditorTheme {
         #endif
     }
 
-    /// White or black foreground guaranteeing high WCAG contrast over `background`.
+    /// White or black foreground guaranteeing high contrast over `background`, preferring white in
+    /// light mode and black in dark mode unless contrast requires switching.
     static func contrastingForeground(over background: EditorColor) -> EditorColor {
         #if canImport(UIKit)
         let resolved = background.resolvedColor(with: .current)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         guard resolved.getRed(&r, green: &g, blue: &b, alpha: &a) else { return .white }
+        let isDark = UITraitCollection.current.userInterfaceStyle == .dark
         #else
         guard let srgb = background.usingColorSpace(.sRGB) else { return .white }
         let (r, g, b) = (srgb.redComponent, srgb.greenComponent, srgb.blueComponent)
+        let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         #endif
-        let fg = RGB(red: Double(r), green: Double(g), blue: Double(b)).contrastingForeground
+        let fg = RGB(red: Double(r), green: Double(g), blue: Double(b)).contrastingForeground(preferringDark: isDark)
         return EditorColor(red: fg.red, green: fg.green, blue: fg.blue, alpha: 1)
     }
 
