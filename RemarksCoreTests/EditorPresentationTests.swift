@@ -745,6 +745,256 @@ struct EditorPresentationTests {
         #expect(r2.lowerBound < r3.lowerBound)
     }
 
+    @Test("Fenced code blocks and incomplete tables align with text margins and draw the active code theme card")
+    func codeBlockAndIncompleteTableCardsAlignWithTextMarginsAndDrawThemeBackground() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+
+        let cases: [(name: String, source: String, expectedFragments: Int)] = [
+            ("fenced code", "Before\n```swift\nlet value = 1\n```\nAfter", 3),
+            ("incomplete table", "Before\n| A | B |\n| 1 | 2 |\nAfter", 2),
+        ]
+
+        for theme in CodeTheme.builtIn {
+            var next = original
+            next.codeThemeID = theme.id
+            AppearanceModel.shared.settings = next
+
+            for item in cases {
+                let (storage, preview) = fixture(item.source)
+                defer { withExtendedLifetime(preview) {} }
+                let manager = try #require(storage.textLayoutManagers.first)
+                manager.ensureLayout(for: storage.documentRange)
+
+                var fragments: [CodeBlockFragment] = []
+                manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+                    if let code = fragment as? CodeBlockFragment { fragments.append(code) }
+                    return true
+                }
+                #expect(fragments.count == item.expectedFragments, "\(theme.id) \(item.name)")
+
+                let containerWidth = try #require(manager.textContainer?.size.width)
+                let padding = try #require(manager.textContainer?.lineFragmentPadding)
+                for fragment in fragments {
+                    let frame = fragment.layoutFragmentFrame
+                    let surface = fragment.renderingSurfaceBounds
+                    #expect(surface.minX <= padding - frame.minX + 0.001, "\(theme.id) \(item.name) leading surface")
+                    #expect(surface.maxX >= containerWidth - padding - frame.minX - 0.001, "\(theme.id) \(item.name) trailing surface")
+                }
+
+                for index in fragments.indices.dropFirst() {
+                    #expect(abs(fragments[index - 1].layoutFragmentFrame.maxY - fragments[index].layoutFragmentFrame.minY) < 0.01)
+                }
+
+                let first = try #require(fragments.first)
+                let last = try #require(fragments.last)
+                for dark in [false, true] {
+                    let snapshot = try renderFragments(fragments, width: Int(ceil(containerWidth)),
+                                                       height: Int(ceil(last.layoutFragmentFrame.maxY)) + 16, dark: dark)
+                    let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: dark)
+                    let editorColor = resolvedRGB(EditorTheme.editorBackground, dark: dark)
+                    #expect(cardColor != editorColor)
+
+                    let topY = Int(floor(first.layoutFragmentFrame.minY + LivePreviewController.cardMargin))
+                    let bottomY = Int(ceil(last.layoutFragmentFrame.maxY - LivePreviewController.cardMargin))
+                    let midX = Int(containerWidth / 2)
+
+                    // Interior top and bottom card padding must show the active code theme background.
+                    expectPixel(snapshot.pixel(x: midX, y: topY + 2), matches: cardColor, "\(theme.id) \(item.name) top padding")
+                    expectPixel(snapshot.pixel(x: midX, y: bottomY - 2), matches: cardColor, "\(theme.id) \(item.name) bottom padding")
+
+                    // Interior boundary between consecutive lines must have no gap or hairline seam.
+                    let seamY = Int(round(first.layoutFragmentFrame.maxY))
+                    expectPixel(snapshot.pixel(x: midX, y: seamY), matches: cardColor, "\(theme.id) \(item.name) seam")
+
+                    // Outer vertical margins, side gutters outside text margins, and rounded corner cutoffs stay at editor background.
+                    expectPixel(snapshot.pixel(x: midX, y: max(0, topY - 2)), matches: editorColor, "\(theme.id) \(item.name) above card")
+                    expectPixel(snapshot.pixel(x: midX, y: bottomY + 2), matches: editorColor, "\(theme.id) \(item.name) below card")
+                    expectPixel(snapshot.pixel(x: 1, y: Int(first.layoutFragmentFrame.midY)), matches: editorColor, "\(theme.id) \(item.name) left gutter")
+                    expectPixel(snapshot.pixel(x: Int(containerWidth) - 2, y: Int(first.layoutFragmentFrame.midY)), matches: editorColor, "\(theme.id) \(item.name) right gutter")
+                    expectPixel(snapshot.pixel(x: Int(padding), y: topY), matches: editorColor, "\(theme.id) \(item.name) top-left rounded corner")
+                    expectPixel(snapshot.pixel(x: Int(containerWidth - padding) - 1, y: topY), matches: editorColor, "\(theme.id) \(item.name) top-right rounded corner")
+                }
+            }
+        }
+    }
+
+    @Test("Closed trailing newline leaves the empty EOF line outside the card while unclosed blocks keep it inside")
+    func codeBlockCardTrailingNewlineDependsOnWhetherFenceIsClosed() throws {
+        // 1. Closed block ending with a newline puts an empty prose line at EOF outside the card.
+        do {
+            let (storage, preview) = fixture("```swift\nlet value = 1\n```\n")
+            defer { withExtendedLifetime(preview) {} }
+            let manager = try #require(storage.textLayoutManagers.first)
+            manager.ensureLayout(for: storage.documentRange)
+
+            var fragments: [CodeBlockFragment] = []
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+                if let code = fragment as? CodeBlockFragment { fragments.append(code) }
+                return true
+            }
+            #expect(fragments.count == 3)
+            let last = try #require(fragments.last)
+            let realLine = try #require(last.textLineFragments.last { $0.characterRange.length > 0 })
+            let emptyLine = try #require(last.textLineFragments.last)
+            #expect(emptyLine.characterRange.length == 0)
+
+            let containerWidth = try #require(manager.textContainer?.size.width)
+            let snapshot = try renderFragments(fragments, width: Int(ceil(containerWidth)),
+                                               height: Int(ceil(last.layoutFragmentFrame.maxY)) + 16, dark: false)
+            let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: false)
+            let editorColor = resolvedRGB(EditorTheme.editorBackground, dark: false)
+            let midX = Int(containerWidth / 2)
+
+            let inClosingPaddingY = Int(floor(last.layoutFragmentFrame.minY + realLine.typographicBounds.maxY + 2))
+            let inEmptyProseLineY = Int(floor(last.layoutFragmentFrame.minY + emptyLine.typographicBounds.maxY - 2))
+            expectPixel(snapshot.pixel(x: midX, y: inClosingPaddingY), matches: cardColor, "closing fence bottom padding")
+            expectPixel(snapshot.pixel(x: midX, y: inEmptyProseLineY), matches: editorColor, "empty EOF prose line")
+        }
+
+        // 2. Unclosed block ending with a newline keeps the empty next code line inside the card.
+        do {
+            let (storage, preview) = fixture("```swift\nlet value = 1\n")
+            defer { withExtendedLifetime(preview) {} }
+            let manager = try #require(storage.textLayoutManagers.first)
+            manager.ensureLayout(for: storage.documentRange)
+
+            var fragments: [CodeBlockFragment] = []
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+                if let code = fragment as? CodeBlockFragment { fragments.append(code) }
+                return true
+            }
+            #expect(fragments.count == 2)
+            let last = try #require(fragments.last)
+            let emptyLine = try #require(last.textLineFragments.last)
+            #expect(emptyLine.characterRange.length == 0)
+
+            let containerWidth = try #require(manager.textContainer?.size.width)
+            let snapshot = try renderFragments(fragments, width: Int(ceil(containerWidth)),
+                                               height: Int(ceil(last.layoutFragmentFrame.maxY)) + 16, dark: false)
+            let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: false)
+            let midX = Int(containerWidth / 2)
+
+            let inOpenCodeLineY = Int(floor(last.layoutFragmentFrame.minY + emptyLine.typographicBounds.maxY - 2))
+            expectPixel(snapshot.pixel(x: midX, y: inOpenCodeLineY), matches: cardColor, "unclosed empty code line stays in card")
+        }
+
+        // 3. Single-line unclosed block renders a complete rounded card with top and bottom padding.
+        do {
+            let (storage, preview) = fixture("```swift")
+            defer { withExtendedLifetime(preview) {} }
+            let manager = try #require(storage.textLayoutManagers.first)
+            manager.ensureLayout(for: storage.documentRange)
+
+            var fragments: [CodeBlockFragment] = []
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+                if let code = fragment as? CodeBlockFragment { fragments.append(code) }
+                return true
+            }
+            #expect(fragments.count == 1)
+            let only = try #require(fragments.first)
+            let containerWidth = try #require(manager.textContainer?.size.width)
+            let padding = try #require(manager.textContainer?.lineFragmentPadding)
+            let snapshot = try renderFragments(fragments, width: Int(ceil(containerWidth)),
+                                               height: Int(ceil(only.layoutFragmentFrame.maxY)) + 16, dark: false)
+            let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: false)
+            let editorColor = resolvedRGB(EditorTheme.editorBackground, dark: false)
+            let midX = Int(containerWidth / 2)
+            let topY = Int(floor(only.layoutFragmentFrame.minY + LivePreviewController.cardMargin))
+            let bottomY = Int(ceil(only.layoutFragmentFrame.maxY - LivePreviewController.cardMargin))
+
+            expectPixel(snapshot.pixel(x: midX, y: topY + 2), matches: cardColor, "single-line top padding")
+            expectPixel(snapshot.pixel(x: midX, y: bottomY - 2), matches: cardColor, "single-line bottom padding")
+            expectPixel(snapshot.pixel(x: Int(padding), y: topY), matches: editorColor, "single-line rounded top-left")
+            expectPixel(snapshot.pixel(x: Int(padding), y: bottomY - 1), matches: editorColor, "single-line rounded bottom-left")
+        }
+    }
+
+    private struct BitmapSnapshot {
+        let width: Int
+        let height: Int
+        let pixels: [UInt8]
+
+        func pixel(x: Int, y: Int) -> (UInt8, UInt8, UInt8) {
+            let cx = min(max(x, 0), width - 1)
+            let cy = min(max(y, 0), height - 1)
+            let offset = (cy * width + cx) * 4
+            return (pixels[offset], pixels[offset + 1], pixels[offset + 2])
+        }
+    }
+
+    private func renderFragments(_ fragments: [CodeBlockFragment], width: Int, height: Int, dark: Bool) throws -> BitmapSnapshot {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let context = try #require(CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+
+        func drawAll() {
+            context.setFillColor(EditorTheme.editorBackground.cgColor)
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            for fragment in fragments {
+                fragment.draw(at: fragment.layoutFragmentFrame.origin, in: context)
+            }
+        }
+
+        #if canImport(UIKit)
+        UITraitCollection(userInterfaceStyle: dark ? .dark : .light).performAsCurrent {
+            UIGraphicsPushContext(context)
+            drawAll()
+            UIGraphicsPopContext()
+        }
+        #else
+        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            drawAll()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        #endif
+        return BitmapSnapshot(width: width, height: height, pixels: pixels)
+    }
+
+    private func resolvedRGB(_ color: EditorColor, dark: Bool) -> (UInt8, UInt8, UInt8) {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var components: [CGFloat] = [0, 0, 0, 1]
+        #if canImport(UIKit)
+        let resolved = color.resolvedColor(with: UITraitCollection(userInterfaceStyle: dark ? .dark : .light))
+        if let converted = resolved.cgColor.converted(to: colorSpace, intent: .defaultIntent, options: nil),
+           let values = converted.components, values.count >= 3 {
+            components = values
+        }
+        #else
+        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            if let converted = color.cgColor.converted(to: colorSpace, intent: .defaultIntent, options: nil),
+               let values = converted.components, values.count >= 3 {
+                components = values
+            }
+        }
+        #endif
+        return (
+            UInt8((min(max(components[0], 0), 1) * 255).rounded()),
+            UInt8((min(max(components[1], 0), 1) * 255).rounded()),
+            UInt8((min(max(components[2], 0), 1) * 255).rounded())
+        )
+    }
+
+    private func expectPixel(_ actual: (UInt8, UInt8, UInt8), matches expected: (UInt8, UInt8, UInt8),
+                             _ context: String, sourceLocation: SourceLocation = #_sourceLocation) {
+        let diff = max(abs(Int(actual.0) - Int(expected.0)),
+                       max(abs(Int(actual.1) - Int(expected.1)),
+                           abs(Int(actual.2) - Int(expected.2))))
+        #expect(diff <= 4, "\(context): expected \(expected), got \(actual)", sourceLocation: sourceLocation)
+    }
+
     #if canImport(UIKit)
     @Test(arguments: ["```", "```\n", "```\n\n```\n", "```swift\nlet value = 1\n```"])
     func firstCodeCaretIsInsideNativeFragment(source: String) throws {

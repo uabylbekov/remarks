@@ -39,6 +39,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
     struct BlockRow {
         let isFirst: Bool
         let isLast: Bool
+        let isUnclosed: Bool
     }
 
     /// Where the editor gets the picture or file details for an `attachment://` line.
@@ -537,7 +538,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         let offset = contentStorage.offset(from: contentStorage.documentRange.location, to: location)
         // A text-mode table row uses the same fragment margins as a line of code, so both ask the same question.
         guard let block = blocks.first(where: { NSLocationInRange(offset, $0.whole) }) else {
-            return tableRow(for: element).map { BlockRow(isFirst: $0.isFirst, isLast: $0.isLast) }
+            return tableRow(for: element).map { BlockRow(isFirst: $0.isFirst, isLast: $0.isLast, isUnclosed: false) }
         }
 
         let lastLine: Int
@@ -548,7 +549,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         } else {
             lastLine = block.open.location
         }
-        return BlockRow(isFirst: offset == block.open.location, isLast: offset == lastLine)
+        return BlockRow(isFirst: offset == block.open.location, isLast: offset == lastLine, isUnclosed: block.close == nil)
     }
 
     // MARK: NSTextContentStorageDelegate
@@ -1269,9 +1270,10 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         // On the first real width measurement, still refresh if attachments or tables were already laid out at an
         // uninitialized container width (0 or greatestFiniteMagnitude).
         let hasWidthDependentBlocks = !richItems.isEmpty || document.blocks.contains { block in
-            if case .attachment = block.kind { return true }
-            if case .table = block.kind { return true }
-            return false
+            switch block.kind {
+            case .attachment, .table, .code: true
+            default: false
+            }
         }
         guard (previous > 0 || hasWidthDependentBlocks), !widthRefreshScheduled else { return }
         widthRefreshScheduled = true
@@ -1281,7 +1283,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
             self.tableLayouts.removeAll()
             let ranges = self.document.blocks.compactMap { block -> NSRange? in
                 switch block.kind {
-                case .attachment, .table: return block.range
+                case .attachment, .table, .code: return block.range
                 default: return nil
                 }
             }

@@ -9,7 +9,7 @@ supersedes the historical keyboard-bar and source-mode presentation descriptions
 ## Decisions (already made)
 
 - TextKit 2 text view (`UITextView` / `NSTextView`) wrapped for SwiftUI.
-- Live styling: visible, editable Markdown markers in a muted color; code in a monospace font with syntax colors on the normal background. Tables and checkboxes remain rendered controls, with whole-note source editing available from the Note menu.
+- Live styling: visible, editable Markdown markers in a muted color; code in a monospace font with syntax colors on a rounded card in the active code theme background. Tables and checkboxes remain rendered controls, with whole-note source editing available from the Note menu.
 - Markdown text is the only source of truth. All styling is display-only (content storage delegate and a layout fragment), so selection, copy, undo, and sync always see the real characters.
 - Syntax highlighting uses the native regex grammar engine (`NotesCore`).
 - Apple frameworks only.
@@ -35,7 +35,7 @@ supersedes the historical keyboard-bar and source-mode presentation descriptions
 | E3 | Outside editing, the editor follows the stored note (so changes that arrive by sync appear). While the user is editing, incoming text never replaces the text under the cursor | Done |
 | E4 | A new empty note takes focus | Done |
 | E5 | Smart quotes, smart dashes, and text replacement are off, because they would corrupt Markdown and code | Done |
-| E6 | Fenced code blocks: fences hidden unless the caret is inside the block, full-width background, code font, syntax colors by fence language | Done |
+| E6 | Fenced code blocks: fences hidden unless the caret is inside the block, text-margin-aligned card background in the active code theme, code font, syntax colors by fence language | Done |
 | E7 | `#` headings: sized and bold, marks hidden unless the caret is on the line | Done |
 | E8 | **iPhone keyboard bar**: code block, inline code, heading, bold, italic, strikethrough, bullets, numbered list, checklist, quote, link, and hide-keyboard. Scrolls sideways | Done, needs device testing |
 | E9 | Shortcuts (hardware keyboard on iPad, Mac): ⌘B bold, ⌘I italic, ⌘E inline code, ⌘K link, ⌥⌘C code block | Done, needs device testing |
@@ -44,7 +44,7 @@ supersedes the historical keyboard-bar and source-mode presentation descriptions
 | E11 | **Inline styles**: bold, italic, strikethrough, inline code, and links are styled, and their marks hide unless the caret is on that line. Nested styles work (bold containing italic). Code spans keep their contents literal | Done (render-verified on Mac and iPhone) |
 | E12 | **Return continues lists**: bullets, numbered lists (counting up), checklists (new item unchecked), and quotes, keeping indentation. Return on an empty item ends the list. Return in the middle of an item splits it. Code blocks and text being composed keep default behavior | Done, logic unit-tested, needs device testing |
 | E13 | **Tappable checkboxes**: `- [ ]` and `- [x]` show a drawn box when the line is not being edited. Tapping or clicking the box toggles it without moving the caret. Checked items are struck through and dimmed | Drawing verified. Tap handling needs device testing |
-| E14 | Code blocks have rounded outer corners, inner padding, and inset text, with the background spanning the full width | Done (render-verified) |
+| E14 | Code blocks and incomplete text-mode tables have rounded outer corners, inner padding, and inset text, with the card background aligned to the leading and trailing text margins in the active code theme background | Done (render-verified) |
 
 ### Keyboard bar behavior
 

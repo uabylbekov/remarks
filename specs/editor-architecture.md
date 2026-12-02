@@ -23,7 +23,7 @@ menus, settings, and presentations. Do not replace this engine or change viewpor
 1. Stored Markdown is the only document source. Presentation never changes copy, undo, or sync content.
 2. Block syntax stays visible and editable, with muted markers and styled content. Inline wrappers and link
    destinations are hidden while reading and revealed when the caret or selection touches their span. Fenced code shows both
-   fences and its editable language on the normal editor background. Headings retain their hierarchy, quotes their
+   fences and its editable language on a rounded card in the active code theme background. Headings retain their hierarchy, quotes their
    indentation, and inline content its styles. Tables and checkboxes remain rendered controls; the Note menu’s
    Edit Markdown Source sheet exposes the entire note, including their syntax, using the same native editor and
    save path. Done returns to the styled presentation. Fenced code is colored by its language. Unknown languages and code bodies over the existing 60,000 UTF-16-unit highlighting limit remain plain code deliberately.
