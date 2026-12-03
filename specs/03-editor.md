@@ -21,7 +21,7 @@ supersedes the historical keyboard-bar and source-mode presentation descriptions
 | Fence scanner (`CodeBlockScanner`) | `NotesCore` | Pure, tested |
 | Highlighter (`SyntaxEngine`, `SyntaxGrammars`) | `NotesCore` | 9 languages, pure, tested |
 | Formatting logic (`MarkdownEditing`, `MarkdownCommand`) | `NotesCore` | Pure, tested. Returns a `TextEdit` and never touches UI |
-| Live preview (`LivePreviewController`, `CodeBlockFragment`) | App, `Editor/` | UI only |
+| Live preview (`LivePreviewController`, `CodeBlockFragment`, `InlineCodeFragment`) | App, `Editor/` | UI only |
 | Text view wrappers (`NoteEditor`) | App, `Editor/` | iOS and macOS |
 | Keyboard bar (`MarkdownAccessoryView`) | App, `Editor/` | iOS only |
 | Colors and fonts (`EditorTheme`) | App, `Editor/` | Placeholder for Spec 11 |
@@ -41,10 +41,14 @@ supersedes the historical keyboard-bar and source-mode presentation descriptions
 | E9 | Shortcuts (hardware keyboard on iPad, Mac): ⌘B bold, ⌘I italic, ⌘E inline code, ⌘K link, ⌥⌘C code block | Done, needs device testing |
 | E10 | Formatting commands go through the text input system, so undo and redo work | Done, needs device testing |
 
-| E11 | **Inline styles**: bold, italic, strikethrough, inline code, and links are styled, and their marks hide unless the caret is on that line. Nested styles work (bold containing italic). Code spans keep their contents literal | Done (render-verified on Mac and iPhone) |
+| E11 | **Inline styles**: bold, italic, strikethrough, inline code (code font, keyword color, and a rounded padded pill in the active code theme background), and links are styled, and their marks hide unless the caret is on that line. Nested styles work (bold containing italic). Code spans keep their contents literal | Done (render-verified on Mac and iPhone) |
 | E12 | **Return continues lists**: bullets, numbered lists (counting up), checklists (new item unchecked), and quotes, keeping indentation. Return on an empty item ends the list. Return in the middle of an item splits it. Code blocks and text being composed keep default behavior | Done, logic unit-tested, needs device testing |
 | E13 | **Tappable checkboxes**: `- [ ]` and `- [x]` show a drawn box when the line is not being edited. Tapping or clicking the box toggles it without moving the caret. Checked items are struck through and dimmed | Drawing verified. Tap handling needs device testing |
 | E14 | Code blocks and incomplete text-mode tables have rounded outer corners, inner padding, and inset text, with the card background aligned to the leading and trailing text margins in the active code theme background | Done (render-verified) |
+
+### Code block copying
+
+Each visible fenced code card has a native Copy button, sized from `EditorTheme.copyButtonSide` so it scales with Dynamic Type (iOS) and the text size setting, centered on the first opening-fence text line and 8 pt in from both the card's top and trailing edges, even when fence metadata wraps. The opening row is taller than a plain fence row by whatever the circle needs to leave that top gap. Copy writes only the code body, excluding fences and the language; it removes the single newline separating the body from a closing fence while preserving intentional blank lines and CRLF. Unclosed blocks preserve their entire body, including a final newline. Empty blocks disable Copy. A checkmark and localized “Copied” label confirm success for 1.5 seconds. Copy does not edit Markdown, move the selection, or add undo history. It remains available in Recently Deleted and disappears in Edit Markdown Source. Text-mode tables and rendered Mermaid previews do not show this button. On iOS the touch area is at least 44 pt square, centered on the circle, and the opening fence row's trailing indent grows to keep text out from under it.
 
 ### Keyboard bar behavior
 

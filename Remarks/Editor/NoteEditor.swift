@@ -311,6 +311,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
         var openURL: OpenURLAction?
         private weak var textView: MarkdownUITextView?
         private var tableViews: TableViewRegistry?
+        private var codeCopyButtons: CodeCopyButtonRegistry?
 
         init(note: Note, commands: EditorCommands?, rendersMarkdown: Bool) {
             session = EditorSession(note: note, commands: commands, rendersMarkdown: rendersMarkdown)
@@ -329,8 +330,10 @@ private struct NoteTextView: UIViewControllerRepresentable {
             tableViews?.onCellFocusChanged = { [weak commands = session.commands] focused in
                 commands?.isEditingTableCell = focused
             }
+            codeCopyButtons = CodeCopyButtonRegistry(container: textView, parentViewController: parentViewController)
             session.onPreviewChanged = { [weak self] preview in
                 self?.connectTableViews(to: preview)
+                self?.codeCopyButtons?.connect(to: preview)
             }
             textView.onFocusChange = { [weak self, weak textView] in
                 self?.tableViews?.isOuterEditorFocused = textView?.isFirstResponder == true
@@ -347,6 +350,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
             textView.onLayout = { [weak self] in
                 self?.session.preview?.containerWidthMayHaveChanged()
                 self?.tableViews?.layoutDidChange()
+                self?.codeCopyButtons?.layoutDidChange()
             }
             textView.onPaste = { [weak self] files in self?.session.paste(files) ?? false }
             textView.onPasteProviders = { [weak self] providers in self?.attachItemProviders(providers, dropLocation: nil) ?? false }
@@ -394,6 +398,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
                 textLayoutManager: textView.textLayoutManager
             )
             connectTableViews(to: session.preview)
+            codeCopyButtons?.connect(to: session.preview)
         }
 
         private func connectTableViews(to preview: LivePreviewController?) {
@@ -411,6 +416,8 @@ private struct NoteTextView: UIViewControllerRepresentable {
         func teardown() {
             tableViews?.teardown()
             tableViews = nil
+            codeCopyButtons?.teardown()
+            codeCopyButtons = nil
             session.detach()
         }
 
@@ -967,6 +974,7 @@ private struct NoteTextView: NSViewRepresentable {
         var openURL: OpenURLAction?
         private weak var textView: MarkdownNSTextView?
         private var tableViews: TableViewRegistry?
+        private var codeCopyButtons: CodeCopyButtonRegistry?
         private var scrollObserverTask: Task<Void, Never>?
         private let filePromiseQueue: OperationQueue = {
             let queue = OperationQueue()
@@ -989,8 +997,10 @@ private struct NoteTextView: NSViewRepresentable {
             tableViews?.onCellFocusChanged = { [weak commands = session.commands] focused in
                 commands?.isEditingTableCell = focused
             }
+            codeCopyButtons = CodeCopyButtonRegistry(container: textView)
             session.onPreviewChanged = { [weak self] preview in
                 self?.connectTableViews(to: preview)
+                self?.codeCopyButtons?.connect(to: preview)
             }
             textView.onFocusChange = { [weak self, weak textView] in
                 let isFocused = textView != nil && textView?.window?.firstResponder === textView
@@ -1000,6 +1010,7 @@ private struct NoteTextView: NSViewRepresentable {
             textView.onLayout = { [weak self] in
                 self?.session.preview?.containerWidthMayHaveChanged()
                 self?.tableViews?.layoutDidChange()
+                self?.codeCopyButtons?.layoutDidChange()
             }
             textView.onPaste = { [weak self] files in self?.session.paste(files) ?? false }
             textView.onPasteURLs = { [weak self] urls in self?.session.paste(fileURLs: urls) ?? false }
@@ -1021,7 +1032,7 @@ private struct NoteTextView: NSViewRepresentable {
             }
             textView.onCheckboxClick = { [weak self] point in self?.handleClick(at: point) ?? false }
 
-            // Observe clip-view scrolling so newly visible tables are positioned as they scroll into view.
+            // Observe clip-view scrolling so newly visible tables and code blocks are positioned as they scroll into view.
             let clipView = scrollView.contentView
             scrollObserverTask?.cancel()
             scrollObserverTask = Task { @MainActor [weak self, weak clipView] in
@@ -1030,6 +1041,9 @@ private struct NoteTextView: NSViewRepresentable {
                     guard !Task.isCancelled else { return }
                     if self?.session.preview?.hasTables == true {
                         self?.tableViews?.scheduleUpdate()
+                    }
+                    if self?.session.preview?.hasCodeBlocks == true {
+                        self?.codeCopyButtons?.scheduleUpdate()
                     }
                 }
             }
@@ -1062,6 +1076,7 @@ private struct NoteTextView: NSViewRepresentable {
                 textLayoutManager: textView.textLayoutManager
             )
             connectTableViews(to: session.preview)
+            codeCopyButtons?.connect(to: session.preview)
         }
 
         private func connectTableViews(to preview: LivePreviewController?) {
@@ -1080,6 +1095,8 @@ private struct NoteTextView: NSViewRepresentable {
             scrollObserverTask = nil
             tableViews?.teardown()
             tableViews = nil
+            codeCopyButtons?.teardown()
+            codeCopyButtons = nil
             session.detach()
         }
 

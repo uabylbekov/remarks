@@ -25,6 +25,7 @@ struct AppearanceSettingsSections: View {
 
         Section("Preview") {
             AppearancePreview(revision: model.revision)
+                .listRowBackground(Color.clear)
         }
 
         Section {
@@ -148,7 +149,7 @@ private struct FontChoiceRow: View {
 // MARK: - Preview
 
 /// A real sample in the chosen fonts and theme (Spec 11, F7), built with the same colors the editor uses.
-private struct AppearancePreview: View {
+struct AppearancePreview: View {
     /// Not read directly: `EditorTheme` caches its fonts and colors by this number, which changes with every setting and
     /// with the system text size. Passing it in redraws the preview exactly when the theme has new values.
     let revision: Int
@@ -178,6 +179,7 @@ private struct AppearancePreview: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, LivePreviewController.cardPadding)
             .padding(.horizontal, LivePreviewController.codeInset)
+            .background(Color(EditorTheme.codeBackground), in: .rect(cornerRadius: CodeBlockFragment.cornerRadius))
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)

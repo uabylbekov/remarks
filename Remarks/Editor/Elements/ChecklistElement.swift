@@ -75,7 +75,7 @@ struct ChecklistElement: MarkdownElement {
 // MARK: - Drawing
 
 /// Draws a round checkbox in the space of a checklist item's hidden `- [ ] ` mark.
-final class ChecklistFragment: NSTextLayoutFragment {
+final class ChecklistFragment: InlineCodeFragment {
     private func number(for key: NSAttributedString.Key) -> CGFloat {
         guard let paragraph = (textElement as? NSTextParagraph)?.attributedString, paragraph.length > 0 else { return 0 }
         let value = paragraph.attribute(key, at: 0, effectiveRange: nil) as? NSNumber
@@ -104,7 +104,7 @@ final class ChecklistFragment: NSTextLayoutFragment {
                       y: layoutFragmentFrame.minY + center - side / 2, width: side, height: side)
     }
 
-    /// The circle may be taller than its line, and would be cut off at the line's edge without this.
+    /// The circle or inline code pills may extend past the line's bounds, and would clip without expanding the surface.
     override var renderingSurfaceBounds: CGRect {
         let frame = layoutFragmentFrame
         return super.renderingSurfaceBounds.union(

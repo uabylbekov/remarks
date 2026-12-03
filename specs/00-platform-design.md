@@ -88,3 +88,7 @@ Before feature work, confirm the project settings. These come from the resizabil
 - No fixed widths, no `UIScreen.main`, no idiom or orientation checks for layout.
 - No custom glass in the content layer. Custom glass is justified in the feature spec.
 - Passes with Dynamic Type at accessibility sizes, Reduce Transparency, and Increase Contrast.
+
+## Build icons
+
+Debug builds use `Icon-Dev.icon`, which carries the DEV band. Release builds retain `Icon.icon`. Both icon files belong to the app resource target; the Debug-specific primary app icon setting selects the development icon.

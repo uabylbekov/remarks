@@ -143,3 +143,17 @@ This is the riskiest change. It decides what happens when a note changes while i
 ## When something fails
 
 Note the device, the iOS or macOS version, and the exact steps. For 2.x and 3.x also note whether the app was open and which note was focused. Anything marked **Fail** or **Odd** goes to the top of the next session.
+
+## Code block copy buttons
+
+Verified on iPhone 18 Pro simulator (2026-12-02) with in-memory screenshot fixtures: the copy icon aligns with the opening language row; tapping shows a checkmark and the “Copied” accessibility label without changing editor focus or opening the keyboard. VoiceOver navigation itself was not exercised.
+
+Remaining checks on iPhone, iPad, and Mac:
+
+- Copy backtick and tilde blocks, including Unicode, CRLF, blank lines, and an unclosed block. Paste into a disposable note and confirm the body matches without fences or language.
+- Scroll, resize, rotate, edit above and inside multiple blocks, and switch notes. Buttons stay with their blocks without covering the language or changing focus, selection, or undo history.
+- Empty blocks disable Copy; Recently Deleted permits it; Edit Markdown Source and rendered Mermaid previews hide it.
+- With VoiceOver, navigate to each Copy button, activate it, and verify the copied feedback. Check accessibility text sizes, light/dark mode, Increase Contrast, and Reduce Motion across code themes. Icons remain recognizable and reachable without obscuring text.
+- Dynamic Type: at the largest accessibility size the Copy circle and its icon grow with the text, the fence row stays clear of it, and the code text does not run underneath. Repeat with the text size setting at its smallest and largest.
+- Touch target: on iPhone and iPad the Copy button responds to a touch within a 44 pt square around the circle. Tap just outside the circle on all sides to confirm it copies, and that a tap on the first code line's text still places the caret.
+- Inline code that wraps across two lines: each line's pill ends at the last visible character, with no extra space at the wrap. Check in a bullet, a checklist item and plain text.

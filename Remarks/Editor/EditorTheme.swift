@@ -95,12 +95,40 @@ enum EditorTheme {
 
     private static var proseSize: CGFloat { baseProseSize * settings.sizeScale }
 
+    /// Side of the circular Copy button on a code block, scaled like the text beside it: Dynamic Type on iOS, then the
+    /// user's size setting.
+    static var copyButtonSide: CGFloat {
+        #if canImport(UIKit)
+        let base = UIFontMetrics(forTextStyle: .body).scaledValue(for: 20)
+        #else
+        let base: CGFloat = 20
+        #endif
+        return base * settings.sizeScale
+    }
+
+    /// Side of the area that responds to a touch on a Copy button of the given circle size. A finger needs at least 44 pt
+    /// (Human Interface Guidelines), which is more than the circle, so the area extends past it; a pointer needs only the
+    /// circle.
+    static func copyButtonHitSide(circle: CGFloat) -> CGFloat {
+        #if os(iOS)
+        max(44, circle + 2 * LivePreviewController.copyButtonInset)
+        #else
+        circle
+        #endif
+    }
+
     static var proseFont: EditorFont { current.proseFont }
 
     static var codeFont: EditorFont { current.codeFont }
 
     /// The smaller code font used for fenced block delimiters (` ```swift `).
     static var fenceFont: EditorFont { current.fenceFont }
+
+    /// Height of a fence row's line of text.
+    static var fenceLineHeight: CGFloat {
+        let font = fenceFont
+        return ceil(font.ascender - font.descender + font.leading)
+    }
 
     /// Complete base attributes for ordinary prose so newly inserted text never falls back to default 12pt black.
     static var bodyAttributes: [NSAttributedString.Key: Any] {
@@ -290,7 +318,7 @@ enum EditorTheme {
     /// The code theme's plain text color, for code that has no token color.
     static var codeTextColor: EditorColor { current.codeTextColor }
 
-    /// Highlight color for inline code spans, drawn from the active code theme without a background box.
+    /// Highlight color for inline code spans, drawn over `codeBackground` from the active code theme.
     static var inlineCodeColor: EditorColor { color(for: .keyword) }
 
     static func color(for scope: SyntaxScope) -> EditorColor {

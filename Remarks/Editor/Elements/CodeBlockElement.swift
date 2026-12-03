@@ -20,7 +20,7 @@ struct CodeBlockElement: MarkdownElement {
         let style = NSMutableParagraphStyle()
         style.firstLineHeadIndent = LivePreviewController.codeInset
         style.headIndent = LivePreviewController.codeInset
-        style.tailIndent = -LivePreviewController.codeInset
+        style.tailIndent = isOpen ? -LivePreviewController.copyButtonReserve : -LivePreviewController.codeInset
         // Native fragment margins separate code from the surrounding prose.
         style.paragraphSpacing = isOpen ? LivePreviewController.fenceGap : 0
 
@@ -28,9 +28,8 @@ struct CodeBlockElement: MarkdownElement {
         paragraph.addAttribute(LivePreviewController.blockMarkerKey, value: 1, range: full)
 
         if isFence {
-            let small = EditorTheme.fenceFont
-            style.minimumLineHeight = ceil(small.ascender - small.descender + small.leading)
-            paragraph.addAttributes([.font: small, .foregroundColor: EditorTheme.dimColor], range: full)
+            style.minimumLineHeight = EditorTheme.fenceLineHeight
+            paragraph.addAttributes([.font: EditorTheme.fenceFont, .foregroundColor: EditorTheme.dimColor], range: full)
             if isOpen, !block.language.isEmpty {
                 let text = paragraph.string as NSString
                 let language = text.range(of: block.language, options: .caseInsensitive)
@@ -74,13 +73,13 @@ struct CodeBlockElement: MarkdownElement {
 
 /// Draws the rounded background card behind code blocks and incomplete text-mode tables, aligned with text margins.
 final class CodeBlockFragment: NSTextLayoutFragment {
-    private static let cornerRadius: CGFloat = 10
+    static let cornerRadius: CGFloat = 10
     /// Interior edges overlap slightly so adjacent lines show no hairline seam at fractional line heights.
     private static let seamOverlap: CGFloat = 0.5
     weak var controller: LivePreviewController?
 
     private var row: LivePreviewController.BlockRow {
-        controller?.blockRow(for: textElement) ?? .init(isFirst: true, isLast: true, isUnclosed: false)
+        controller?.blockRow(for: textElement) ?? .init(isFirst: true, isLast: true, isUnclosed: false, isCode: false)
     }
 
     private var padding: CGFloat {
@@ -95,7 +94,9 @@ final class CodeBlockFragment: NSTextLayoutFragment {
     /// TextKit reserves these margins before computing line and caret geometry.
     /// Paragraph spacing alone is insufficient: the first paragraph can omit spacing before it.
     override var topMargin: CGFloat {
-        row.isFirst ? LivePreviewController.cardMargin + LivePreviewController.cardPadding : 0
+        guard row.isFirst else { return 0 }
+        return LivePreviewController.cardMargin
+            + (row.isCode ? LivePreviewController.openingRowTopPadding : LivePreviewController.cardPadding)
     }
 
     override var bottomMargin: CGFloat {

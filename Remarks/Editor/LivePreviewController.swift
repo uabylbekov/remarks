@@ -16,6 +16,8 @@ typealias StorageEditActions = NSTextStorageEditActions
 final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTextLayoutManagerDelegate, NSTextStorageDelegate {
     /// Marks a paragraph as part of a code block, so the layout manager gives it a `CodeBlockFragment`.
     static let blockMarkerKey = NSAttributedString.Key("notes.codeBlock")
+    /// Marks inline code spans (`...`) so layout fragments draw a rounded background pill behind them.
+    static let inlineCodeKey = NSAttributedString.Key("notes.inlineCode")
     static let checklistKey = NSAttributedString.Key("notes.checklist")          // 1 unchecked, 2 checked
     static let checklistWidthKey = NSAttributedString.Key("notes.checklistWidth")
     /// A destination on a link's text, so a tap or click can open it.
@@ -27,6 +29,23 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
     static let codeInset: CGFloat = 12
     /// Space on the trailing side of a table's grid for its native trailing caret.
     static let tableGutter: CGFloat = 8
+    /// Size of the floating copy button inside each fenced code block's opening row, and how far its circle sits from the
+    /// card's trailing edge.
+    static var copyButtonSize: CGSize { CGSize(width: EditorTheme.copyButtonSide, height: EditorTheme.copyButtonSide) }
+    static let copyButtonInset: CGFloat = 8
+    /// Space above the opening fence row's text. The Copy button sits `copyButtonInset` from the top of the card and is
+    /// centered on that text, so the row needs as much room above its text as the button reaches above its center.
+    static var copyButtonTopPadding: CGFloat {
+        copyButtonInset + (copyButtonSize.height - EditorTheme.fenceLineHeight) / 2
+    }
+    static var openingRowTopPadding: CGFloat { max(cardPadding, copyButtonTopPadding) }
+    /// Space the opening fence row keeps free at its trailing edge, so its text never runs under the button or the area
+    /// around it that responds to a touch.
+    static var copyButtonReserve: CGFloat {
+        let circle = copyButtonSize.width
+        let hit = EditorTheme.copyButtonHitSide(circle: circle)
+        return max(circle + copyButtonInset + 8, copyButtonInset + (circle + hit) / 2)
+    }
     /// Space inside a code or text-table block above its first row and below its last row.
     static let cardPadding: CGFloat = 4
     /// Space outside a code or text-table block, above and below it. Always the same, whatever the neighboring lines hold,
@@ -40,6 +59,8 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         let isFirst: Bool
         let isLast: Bool
         let isUnclosed: Bool
+        /// A fenced code block, as opposed to a text-mode table row that shares its card.
+        let isCode: Bool
     }
 
     /// Where the editor gets the picture or file details for an `attachment://` line.
@@ -53,6 +74,8 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
     /// every line asks for them while it is styled.
     private var document = MarkdownDocument("")
     private(set) var blocks: [CodeBlock] = []
+    private var codeBlockIDs: [UUID] = []
+    var hasCodeBlocks: Bool { !blocks.isEmpty }
     /// The table blocks of the document, in order. A table is known by its position in this list.
     private var tables: [MarkdownDocument.Block] = []
     private var tableIDs: [UUID] = []
@@ -70,6 +93,8 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
     private var selectionVersion = 0
     /// Called after styling changes, so a table's view can be placed again once the text has been laid out.
     var onTablesChanged: (() -> Void)?
+    /// Called after styling or layout invalidation changes, so code block copy buttons can be updated.
+    var onCodeBlocksChanged: (() -> Void)?
     /// Writes a change to the text the way typing does, so undo, saving and history all see it.
     var applyTableEdit: ((TextEdit) -> Void)?
     /// Puts the caret in the text view, which also takes the keyboard back from a table.
@@ -112,6 +137,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         tableLayouts.removeAll()
         tableModels.removeAll()
         onTablesChanged = nil
+        onCodeBlocksChanged = nil
         applyTableEdit = nil
         placeCaret = nil
         onEnterTable = nil
@@ -156,6 +182,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
             redraw = narrowed
         }
         onTablesChanged?()
+        onCodeBlocksChanged?()
 
         // TextKit 2 already regenerates the edited paragraph synchronously during processEditing.
         // Skip the redundant async invalidation only for plain single-paragraph edits with complete base attributes
@@ -244,11 +271,17 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
     @discardableResult
     private func rescan(_ text: String, editedRange: NSRange? = nil, delta: Int = 0) -> NSRange? {
         if text != parsedText { richRenderer.release(requester: richRequester) }
+        let previousBlocks = blocks
+        let previousBlockIDs = codeBlockIDs
         let previousTables = tables
         let previousIDs = tableIDs
         let update = editedRange.map { document.updating(text, editedRange: $0, changeInLength: delta) }
         document = update?.document ?? MarkdownDocument(text)
         blocks = document.codeBlocks
+        codeBlockIDs = Self.stableIDs(
+            current: codeBlockIDs, previousIDs: previousBlockIDs,
+            previousRanges: previousBlocks.map(\.whole), ranges: blocks.map(\.whole),
+            previousText: parsedText, text: text, editedRange: editedRange, delta: delta)
         let source = text as NSString
         var nextTables: [MarkdownDocument.Block] = []
         var nextModels: [Int: MarkdownTable?] = [:]
@@ -259,23 +292,44 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
             nextTables.append(block)
         }
         tables = nextTables
+        tableIDs = Self.stableIDs(
+            current: tableIDs, previousIDs: previousIDs,
+            previousRanges: previousTables.map(\.range), ranges: tables.map(\.range),
+            previousText: parsedText, text: text, editedRange: editedRange, delta: delta)
+        richItems = RichMarkdown.scan(text, document: document)
+        parsedText = text
+        tableModels = nextModels
+        return update?.redrawRange
+    }
+
+    /// Keeps the identity of each table or code block across a rescan, so views placed for it stay in place.
+    /// After a typing edit a block keeps its ID when it sits where the edit says it should; after a replacement
+    /// from sync, only unambiguous, unchanged contents keep theirs.
+    private static func stableIDs(
+        current: [UUID], previousIDs: [UUID], previousRanges: [NSRange], ranges: [NSRange],
+        previousText: String, text: String, editedRange: NSRange?, delta: Int
+    ) -> [UUID] {
         if let editedRange {
             let oldEnd = editedRange.location + editedRange.length - delta
-            var available = Set(previousTables.indices)
-            tableIDs = tables.map { table in
+            var available = Set(previousRanges.indices)
+            return ranges.map { newRange in
                 let match = available.first { index in
-                    let range = previousTables[index].range
-                    let expected: NSRange?
+                    let range = previousRanges[index]
+                    let expected: [NSRange]
                     if NSMaxRange(range) <= editedRange.location {
-                        expected = range
+                        // An edit that touches the end of a block may have extended it, as typing a backtick after a
+                        // closing fence does.
+                        expected = NSMaxRange(range) == editedRange.location
+                            ? [range, NSRange(location: range.location, length: range.length + delta)]
+                            : [range]
                     } else if range.location >= oldEnd {
-                        expected = NSRange(location: range.location + delta, length: range.length)
+                        expected = [NSRange(location: range.location + delta, length: range.length)]
                     } else if range.location <= editedRange.location, NSMaxRange(range) >= oldEnd {
-                        expected = NSRange(location: range.location, length: range.length + delta)
+                        expected = [NSRange(location: range.location, length: range.length + delta)]
                     } else {
-                        expected = nil
+                        expected = []
                     }
-                    return expected == table.range
+                    return expected.contains(newRange)
                 }
                 if let match, previousIDs.indices.contains(match) {
                     available.remove(match)
@@ -283,25 +337,20 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
                 }
                 return UUID()
             }
-        } else if text != parsedText || tableIDs.count != tables.count {
-            // For replacements from sync, preserve only unambiguous, unchanged table contents.
-            let oldSource = parsedText as NSString
-            let newSource = text as NSString
-            let oldStrings = previousTables.map { oldSource.substring(with: $0.range) }
-            let newStrings = tables.map { newSource.substring(with: $0.range) }
-            tableIDs = newStrings.map { value in
-                if oldStrings.filter({ $0 == value }).count == 1,
-                   newStrings.filter({ $0 == value }).count == 1,
-                   let index = oldStrings.firstIndex(of: value), previousIDs.indices.contains(index) {
-                    return previousIDs[index]
-                }
-                return UUID()
-            }
         }
-        richItems = RichMarkdown.scan(text, document: document)
-        parsedText = text
-        tableModels = nextModels
-        return update?.redrawRange
+        guard text != previousText || current.count != ranges.count else { return current }
+        let oldSource = previousText as NSString
+        let newSource = text as NSString
+        let oldStrings = previousRanges.map { oldSource.substring(with: $0) }
+        let newStrings = ranges.map { newSource.substring(with: $0) }
+        return newStrings.map { value in
+            if oldStrings.filter({ $0 == value }).count == 1,
+               newStrings.filter({ $0 == value }).count == 1,
+               let index = oldStrings.firstIndex(of: value), previousIDs.indices.contains(index) {
+                return previousIDs[index]
+            }
+            return UUID()
+        }
     }
 
     /// Call after text is replaced programmatically (a different note, or a sync update), or when settings change.
@@ -499,6 +548,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
             storage.endEditing()
         }
         onTablesChanged?()
+        onCodeBlocksChanged?()
     }
 
     // MARK: Active region
@@ -538,7 +588,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         let offset = contentStorage.offset(from: contentStorage.documentRange.location, to: location)
         // A text-mode table row uses the same fragment margins as a line of code, so both ask the same question.
         guard let block = blocks.first(where: { NSLocationInRange(offset, $0.whole) }) else {
-            return tableRow(for: element).map { BlockRow(isFirst: $0.isFirst, isLast: $0.isLast, isUnclosed: false) }
+            return tableRow(for: element).map { BlockRow(isFirst: $0.isFirst, isLast: $0.isLast, isUnclosed: false, isCode: false) }
         }
 
         let lastLine: Int
@@ -549,7 +599,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         } else {
             lastLine = block.open.location
         }
-        return BlockRow(isFirst: offset == block.open.location, isLast: offset == lastLine, isUnclosed: block.close == nil)
+        return BlockRow(isFirst: offset == block.open.location, isLast: offset == lastLine, isUnclosed: block.close == nil, isCode: true)
     }
 
     // MARK: NSTextContentStorageDelegate
@@ -662,6 +712,99 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         }
         tokenCache[block.open.location] = tokens
         return tokens
+    }
+
+    struct CodeBlockPlacement {
+        let id: UUID
+        let frame: CGRect
+        let isEmpty: Bool
+    }
+
+    func codeBlockIndex(for id: UUID) -> Int? { codeBlockIDs.firstIndex(of: id) }
+
+    /// Extracts the code lines of a fenced block without its opening or closing fences, dropping at most
+    /// the single trailing newline that separates the last line of code from the closing fence.
+    func codeBody(forBlockID id: UUID) -> String? {
+        codeBlockIndex(for: id).flatMap(codeBody(at:))
+    }
+
+    private func codeBody(at index: Int) -> String? {
+        guard blocks.indices.contains(index),
+              let storage = contentStorage?.textStorage else { return nil }
+        let source = storage.string as NSString
+        let bodyRange = blocks[index].body
+        guard bodyRange.location >= 0, NSMaxRange(bodyRange) <= source.length else { return nil }
+        let body = source.substring(with: bodyRange)
+        return blocks[index].close == nil ? body : Self.strippingSingleTrailingNewline(from: body)
+    }
+
+    private static func strippingSingleTrailingNewline(from text: String) -> String {
+        var result = text
+        if result.unicodeScalars.suffix(2).elementsEqual("\r\n".unicodeScalars) {
+            result.unicodeScalars.removeLast(2)
+        } else if let last = result.unicodeScalars.last, last == "\n" || last == "\r" {
+            result.unicodeScalars.removeLast()
+        }
+        return result
+    }
+
+    /// Lays out the visible TextKit 2 viewport when overlays sync outside a `layoutSubviews()` pass.
+    func ensureViewportLayoutForOverlays() {
+        guard hasCodeBlocks || hasTables else { return }
+        layoutManager?.textViewportLayoutController.layoutViewport()
+    }
+
+    /// Screen placements for fenced code block Copy buttons in text-container coordinates.
+    /// Excludes incomplete text-mode tables and Mermaid blocks currently showing rendered diagram previews.
+    func copyButtonPlacements(forcingLayout: Bool = false) -> [CodeBlockPlacement] {
+        guard let layoutManager, let contentStorage else { return [] }
+        if forcingLayout {
+            layoutManager.ensureLayout(for: contentStorage.documentRange)
+        }
+        var result: [CodeBlockPlacement] = []
+        for index in blocks.indices {
+            guard codeBlockIDs.indices.contains(index) else { continue }
+            let block = blocks[index]
+            guard let location = contentStorage.location(contentStorage.documentRange.location, offsetBy: block.open.location) else {
+                continue
+            }
+            let fragment: NSTextLayoutFragment?
+            if forcingLayout {
+                fragment = layoutManager.textLayoutFragment(for: location)
+            } else {
+                var found: NSTextLayoutFragment?
+                layoutManager.enumerateTextLayoutFragments(from: location, options: []) { candidate in
+                    if candidate.rangeInElement.location.compare(location) == .orderedSame, candidate.state == .layoutAvailable {
+                        found = candidate
+                    }
+                    return false
+                }
+                fragment = found
+            }
+            guard let codeFragment = fragment as? CodeBlockFragment else { continue }
+            let cardFrame = codeFragment.cardBounds.offsetBy(
+                dx: codeFragment.layoutFragmentFrame.minX,
+                dy: codeFragment.layoutFragmentFrame.minY
+            )
+            let buttonSize = Self.copyButtonSize
+            guard cardFrame.width >= buttonSize.width + 2 * Self.copyButtonInset,
+                  cardFrame.height > 0 else { continue }
+            guard let openingLine = codeFragment.textLineFragments.first else { continue }
+            let lineBounds = openingLine.typographicBounds.offsetBy(
+                dx: codeFragment.layoutFragmentFrame.minX,
+                dy: codeFragment.layoutFragmentFrame.minY
+            )
+            let x = cardFrame.maxX - Self.copyButtonInset - buttonSize.width
+            // Center on the opening row's text, staying clear of the card's top and bottom edges.
+            let centeredY = lineBounds.midY - buttonSize.height / 2
+            let y = min(max(centeredY, cardFrame.minY + 2), max(cardFrame.minY + 2, cardFrame.maxY - buttonSize.height - 2))
+            result.append(CodeBlockPlacement(
+                id: codeBlockIDs[index],
+                frame: CGRect(x: x, y: y, width: buttonSize.width, height: buttonSize.height),
+                isEmpty: codeBody(at: index)?.isEmpty ?? true
+            ))
+        }
+        return result
     }
 
     func tableID(at index: Int) -> UUID? {
@@ -1350,6 +1493,20 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
             }
             if paragraph.attributedString.attribute(Self.checklistKey, at: 0, effectiveRange: nil) != nil {
                 return ChecklistFragment(textElement: textElement, range: textElement.elementRange)
+            }
+            var hasInlineCode = false
+            paragraph.attributedString.enumerateAttribute(
+                Self.inlineCodeKey,
+                in: NSRange(location: 0, length: paragraph.attributedString.length),
+                options: .longestEffectiveRangeNotRequired
+            ) { value, _, stop in
+                if value != nil {
+                    hasInlineCode = true
+                    stop.pointee = true
+                }
+            }
+            if hasInlineCode {
+                return InlineCodeFragment(textElement: textElement, range: textElement.elementRange)
             }
         }
         return NSTextLayoutFragment(textElement: textElement, range: textElement.elementRange)

@@ -79,6 +79,7 @@ enum InlineStyler {
                 paragraph.addAttributes([
                     .font: EditorTheme.inlineCodeFont(matching: base),
                     .foregroundColor: EditorTheme.inlineCodeColor,
+                    LivePreviewController.inlineCodeKey: 1,
                 ], range: span.content)
             case .link:
                 paragraph.addAttributes([
@@ -135,5 +136,82 @@ enum InlineStyler {
             text.addAttribute(.font, value: EditorTheme.proseFont, range: range)
         }
         text.addAttribute(.foregroundColor, value: EditorTheme.dimColor, range: range)
+    }
+}
+
+// MARK: - Drawing
+
+/// Draws rounded pill backgrounds behind inline code spans (`...`) in the active code theme background.
+class InlineCodeFragment: NSTextLayoutFragment {
+    static let cornerRadius: CGFloat = 5
+    static let horizontalPadding: CGFloat = 3
+    static let verticalPadding: CGFloat = 1.5
+
+    override var renderingSurfaceBounds: CGRect {
+        Self.pillBounds(in: self).reduce(super.renderingSurfaceBounds) { $0.union($1) }
+    }
+
+    override func draw(at point: CGPoint, in context: CGContext) {
+        Self.drawPills(for: self, at: point, in: context)
+        super.draw(at: point, in: context)
+    }
+
+    /// Computes pill rectangles in fragment-local coordinates so inline code spans keep tight vertical bounds even
+    /// when line spacing increases.
+    static func pillBounds(in fragment: NSTextLayoutFragment) -> [CGRect] {
+        guard let paragraph = (fragment.textElement as? NSTextParagraph)?.attributedString,
+              paragraph.length > 0 else { return [] }
+        let paragraphBounds = NSRange(location: 0, length: paragraph.length)
+        var rects: [CGRect] = []
+        for line in fragment.textLineFragments where line.characterRange.length > 0 {
+            let lineRange = NSIntersectionRange(line.characterRange, paragraphBounds)
+            guard lineRange.length > 0 else { continue }
+            let baseline = line.typographicBounds.minY + line.glyphOrigin.y
+            paragraph.enumerateAttribute(LivePreviewController.inlineCodeKey, in: lineRange) { value, runRange, _ in
+                guard value != nil, runRange.length > 0 else { return }
+                let font = (paragraph.attribute(.font, at: runRange.location, effectiveRange: nil) as? EditorFont)
+                    ?? EditorTheme.codeFont
+                // Where a span wraps, the space it wrapped at hangs past the last visible character; leave it out.
+                var runEnd = NSMaxRange(runRange)
+                if runEnd >= NSMaxRange(lineRange) {
+                    let lastVisible = (paragraph.string as NSString).rangeOfCharacter(
+                        from: CharacterSet.whitespacesAndNewlines.inverted, options: .backwards, range: runRange)
+                    runEnd = lastVisible.location == NSNotFound ? runRange.location : NSMaxRange(lastVisible)
+                }
+                let rawStartX = line.locationForCharacter(at: runRange.location).x
+                let rawEndX = runEnd < NSMaxRange(lineRange)
+                    ? line.locationForCharacter(at: runEnd).x
+                    : line.typographicBounds.width
+                let startX = line.typographicBounds.minX + min(rawStartX, rawEndX)
+                let endX = line.typographicBounds.minX + max(rawStartX, rawEndX)
+                let topY = baseline - font.ascender
+                let bottomY = baseline - font.descender
+                let rect = CGRect(
+                    x: startX,
+                    y: topY,
+                    width: max(0, endX - startX),
+                    height: max(0, bottomY - topY)
+                ).insetBy(dx: -horizontalPadding, dy: -verticalPadding)
+                if rect.width > 0, rect.height > 0 {
+                    rects.append(rect)
+                }
+            }
+        }
+        return rects
+    }
+
+    /// Fills rounded code-theme pills behind inline code runs in `fragment` at the fragment's drawing origin `point`.
+    private static func drawPills(for fragment: NSTextLayoutFragment, at point: CGPoint, in context: CGContext) {
+        let rects = pillBounds(in: fragment)
+        guard !rects.isEmpty else { return }
+        context.saveGState()
+        context.setFillColor(EditorTheme.codeBackground.cgColor)
+        for localRect in rects {
+            let rect = localRect.offsetBy(dx: point.x, dy: point.y)
+            let radius = min(cornerRadius, rect.width / 2, rect.height / 2)
+            context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        }
+        context.fillPath()
+        context.restoreGState()
     }
 }
