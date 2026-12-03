@@ -95,12 +95,40 @@ enum EditorTheme {
 
     private static var proseSize: CGFloat { baseProseSize * settings.sizeScale }
 
+    /// Side of the circular Copy button on a code block, scaled like the text beside it: Dynamic Type on iOS, then the
+    /// user's size setting.
+    static var copyButtonSide: CGFloat {
+        #if canImport(UIKit)
+        let base = UIFontMetrics(forTextStyle: .body).scaledValue(for: 20)
+        #else
+        let base: CGFloat = 20
+        #endif
+        return base * settings.sizeScale
+    }
+
+    /// Side of the area that responds to a touch on a Copy button of the given circle size. A finger needs at least 44 pt
+    /// (Human Interface Guidelines), which is more than the circle, so the area extends past it; a pointer needs only the
+    /// circle.
+    static func copyButtonHitSide(circle: CGFloat) -> CGFloat {
+        #if os(iOS)
+        max(44, circle + 2 * LivePreviewController.copyButtonInset)
+        #else
+        circle
+        #endif
+    }
+
     static var proseFont: EditorFont { current.proseFont }
 
     static var codeFont: EditorFont { current.codeFont }
 
     /// The smaller code font used for fenced block delimiters (` ```swift `).
     static var fenceFont: EditorFont { current.fenceFont }
+
+    /// Height of a fence row's line of text.
+    static var fenceLineHeight: CGFloat {
+        let font = fenceFont
+        return ceil(font.ascender - font.descender + font.leading)
+    }
 
     /// Complete base attributes for ordinary prose so newly inserted text never falls back to default 12pt black.
     static var bodyAttributes: [NSAttributedString.Key: Any] {
@@ -267,17 +295,20 @@ enum EditorTheme {
         #endif
     }
 
-    /// White or black foreground guaranteeing high WCAG contrast over `background`.
+    /// White or black foreground guaranteeing high contrast over `background`, preferring white in
+    /// light mode and black in dark mode unless contrast requires switching.
     static func contrastingForeground(over background: EditorColor) -> EditorColor {
         #if canImport(UIKit)
         let resolved = background.resolvedColor(with: .current)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         guard resolved.getRed(&r, green: &g, blue: &b, alpha: &a) else { return .white }
+        let isDark = UITraitCollection.current.userInterfaceStyle == .dark
         #else
         guard let srgb = background.usingColorSpace(.sRGB) else { return .white }
         let (r, g, b) = (srgb.redComponent, srgb.greenComponent, srgb.blueComponent)
+        let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         #endif
-        let fg = RGB(red: Double(r), green: Double(g), blue: Double(b)).contrastingForeground
+        let fg = RGB(red: Double(r), green: Double(g), blue: Double(b)).contrastingForeground(preferringDark: isDark)
         return EditorColor(red: fg.red, green: fg.green, blue: fg.blue, alpha: 1)
     }
 
@@ -287,7 +318,7 @@ enum EditorTheme {
     /// The code theme's plain text color, for code that has no token color.
     static var codeTextColor: EditorColor { current.codeTextColor }
 
-    /// Highlight color for inline code spans, drawn from the active code theme without a background box.
+    /// Highlight color for inline code spans, drawn over `codeBackground` from the active code theme.
     static var inlineCodeColor: EditorColor { color(for: .keyword) }
 
     static func color(for scope: SyntaxScope) -> EditorColor {

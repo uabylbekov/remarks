@@ -125,25 +125,34 @@ private struct NewTagPrompt: ViewModifier {
     @Environment(\.modelContext) private var context
 
     func body(content: Content) -> some View {
-        content.alert("New Tag", item: $note) { note in
-            TextField("Tag name", text: $text)
-            Button("Add") {
-                guard !note.isDeleted, note.modelContext != nil else { text = ""; return }
-                do {
-                    try Library(context: context).addTag(named: text, to: note)
-                    try context.save()
-                    text = ""
-                } catch {
-                    context.rollback()
-                    errorMessage = error.localizedDescription
+        content
+            .background {
+                ZStack {
+                    Color.clear
+                        .alert("New Tag", item: $note) { note in
+                            TextField("Tag name", text: $text)
+                            Button("Add") {
+                                guard !note.isDeleted, note.modelContext != nil else { text = ""; return }
+                                do {
+                                    try Library(context: context).addTag(named: text, to: note)
+                                    try context.save()
+                                    text = ""
+                                } catch {
+                                    context.rollback()
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Cancel", role: .cancel) { text = "" }
+                        }
+                    Color.clear
+                        .alert("Unable to Add Tag", item: $errorMessage) { _ in
+                            Button("OK", role: .cancel) {}
+                        } message: { Text(verbatim: $0) }
                 }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
-            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button("Cancel", role: .cancel) { text = "" }
-        }
-        .alert("Unable to Add Tag", item: $errorMessage) { _ in
-            Button("OK", role: .cancel) {}
-        } message: { Text(verbatim: $0) }
     }
 }
 

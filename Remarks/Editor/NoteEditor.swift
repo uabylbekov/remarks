@@ -73,6 +73,8 @@ private final class MarkdownUITextView: UITextView {
     var onOutdent: (() -> Void)?
     /// Called with a pasted picture. Returns false when nothing took it, so the text view pastes normally.
     var onPaste: (([PastedFile]) -> Bool)?
+    /// Called with pasted non-text item providers (such as files copied from the Files app).
+    var onPasteProviders: (([NSItemProvider]) -> Bool)?
     /// Called after every layout, so the editor can notice a change of width (rotation, a resized window).
     var onLayout: (() -> Void)?
     /// Called when the text view gains or loses the keyboard.
@@ -129,26 +131,66 @@ private final class MarkdownUITextView: UITextView {
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)), isEditable, onPaste != nil, UIPasteboard.general.hasImages { return true }
+        if action == #selector(paste(_:)), isEditable {
+            let board = UIPasteboard.general
+            if onPaste != nil, board.hasImages { return true }
+            if onPasteProviders != nil, board.itemProviders.contains(where: Self.isAttachableItemProvider) { return true }
+        }
         return super.canPerformAction(action, withSender: sender)
     }
 
     override func paste(_ sender: Any?) {
         guard isEditable else { return }
-        // Text wins when the clipboard holds both, as when copying from a web page.
-        if !UIPasteboard.general.hasStrings, let file = Self.pastedPicture(), onPaste?([file]) == true { return }
+        let board = UIPasteboard.general
+        // Text wins when the clipboard holds both text and an image, as when copying from a web page.
+        if !board.hasStrings, let files = Self.pastedPictures(), !files.isEmpty, onPaste?(files) == true { return }
+        let providers = board.itemProviders.filter(Self.isAttachableItemProvider)
+        if !providers.isEmpty,
+           (!board.hasStrings || providers.contains { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }),
+           onPasteProviders?(providers) == true {
+            return
+        }
         super.paste(sender)
     }
 
-    private static func pastedPicture() -> PastedFile? {
+    nonisolated static func isAttachableItemProvider(_ provider: NSItemProvider) -> Bool {
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) { return true }
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) { return true }
+        if !provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+           !provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier),
+           provider.hasItemConformingToTypeIdentifier(UTType.data.identifier) {
+            return true
+        }
+        return false
+    }
+
+    private static func pastedPictures() -> [PastedFile]? {
         let board = UIPasteboard.general
-        for type in [UTType.png, .jpeg, .heic, .gif] {
-            if let data = board.data(forPasteboardType: type.identifier) {
-                return PastedFile(data: data, fileName: "Pasted Image.\(type.preferredFilenameExtension ?? "png")", type: type)
+        var files: [PastedFile] = []
+        let preferredTypes: [UTType] = [.png, .jpeg, .heic, .gif]
+        for item in board.items {
+            var matched = false
+            for type in preferredTypes {
+                if let data = item[type.identifier] as? Data {
+                    files.append(PastedFile(data: data, fileName: "Pasted Image.\(type.preferredFilenameExtension ?? "png")", type: type))
+                    matched = true
+                    break
+                } else if let image = item[type.identifier] as? UIImage, let data = image.pngData() {
+                    files.append(PastedFile(data: data, fileName: "Pasted Image.png", type: .png))
+                    matched = true
+                    break
+                }
+            }
+            if matched { continue }
+        }
+        if !files.isEmpty { return files }
+        let images = board.images ?? (board.image.map { [$0] } ?? [])
+        for image in images {
+            if let data = image.pngData() {
+                files.append(PastedFile(data: data, fileName: "Pasted Image.png", type: .png))
             }
         }
-        guard let image = board.image, let data = image.pngData() else { return nil }
-        return PastedFile(data: data, fileName: "Pasted Image.png", type: .png)
+        return files.isEmpty ? nil : files
     }
 
     // The titles show in the shortcut list that appears when the Command key is held down.
@@ -227,8 +269,11 @@ private struct NoteTextView: UIViewControllerRepresentable {
         textView.smartDashesType = .no
         textView.smartInsertDeleteType = .no
         textView.delegate = context.coordinator
+        textView.textDropDelegate = context.coordinator
         context.coordinator.session.onSaveError = onSaveError
         context.coordinator.attach(to: textView, parentViewController: controller)
+        commands?.handler = { [weak coordinator = context.coordinator] in coordinator?.perform($0) }
+        commands?.insert = { [weak coordinator = context.coordinator] in coordinator?.insertBlock($0) ?? false }
         if let initialSelection {
             textView.selectedRange = NSRange(location: min(initialSelection, textView.textStorage.length), length: 0)
         }
@@ -246,7 +291,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
         session.refreshAttachmentsIfChanged()
         session.scenePhaseChanged(to: scenePhase)
         commands?.handler = { [weak coordinator = context.coordinator] in coordinator?.perform($0) }
-        commands?.insert = { [weak coordinator = context.coordinator] in coordinator?.insertBlock($0) }
+        commands?.insert = { [weak coordinator = context.coordinator] in coordinator?.insertBlock($0) ?? false }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: NativeEditorViewController, context: Context) -> CGSize? {
@@ -260,12 +305,13 @@ private struct NoteTextView: UIViewControllerRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, UITextDropDelegate {
         let session: EditorSession
         /// Opens a link that was tapped or clicked, the way the rest of the app does.
         var openURL: OpenURLAction?
         private weak var textView: MarkdownUITextView?
         private var tableViews: TableViewRegistry?
+        private var codeCopyButtons: CodeCopyButtonRegistry?
 
         init(note: Note, commands: EditorCommands?, rendersMarkdown: Bool) {
             session = EditorSession(note: note, commands: commands, rendersMarkdown: rendersMarkdown)
@@ -284,8 +330,10 @@ private struct NoteTextView: UIViewControllerRepresentable {
             tableViews?.onCellFocusChanged = { [weak commands = session.commands] focused in
                 commands?.isEditingTableCell = focused
             }
+            codeCopyButtons = CodeCopyButtonRegistry(container: textView, parentViewController: parentViewController)
             session.onPreviewChanged = { [weak self] preview in
                 self?.connectTableViews(to: preview)
+                self?.codeCopyButtons?.connect(to: preview)
             }
             textView.onFocusChange = { [weak self, weak textView] in
                 self?.tableViews?.isOuterEditorFocused = textView?.isFirstResponder == true
@@ -302,8 +350,10 @@ private struct NoteTextView: UIViewControllerRepresentable {
             textView.onLayout = { [weak self] in
                 self?.session.preview?.containerWidthMayHaveChanged()
                 self?.tableViews?.layoutDidChange()
+                self?.codeCopyButtons?.layoutDidChange()
             }
             textView.onPaste = { [weak self] files in self?.session.paste(files) ?? false }
+            textView.onPasteProviders = { [weak self] providers in self?.attachItemProviders(providers, dropLocation: nil) ?? false }
             textView.inputAccessoryView = MarkdownAccessoryView(
                 commands: session.commands,
                 onCommand: { [weak self] in self?.perform($0) },
@@ -326,6 +376,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
                     setText: { [weak textView] in textView?.text = $0 },
                     selection: { [weak textView] in textView?.selectedRange ?? NSRange(location: 0, length: 0) },
                     isComposing: { [weak textView] in textView?.markedTextRange != nil },
+                    unmarkText: { [weak textView] in textView?.unmarkText() },
                     applyEdit: { [weak self] in self?.replaceText($0) ?? false },
                     undoManager: { [weak textView] in textView?.undoManager },
                     applyFont: { [weak textView] in
@@ -338,11 +389,16 @@ private struct NoteTextView: UIViewControllerRepresentable {
                         textView?.isEditable = editable
                         self?.tableViews?.isEditable = editable
                     },
-                    focus: { [weak parentViewController] in parentViewController?.focusTextView() }
+                    focus: { [weak parentViewController] in parentViewController?.focusTextView() },
+                    displayScale: { [weak textView] in
+                        let scale = textView?.traitCollection.displayScale ?? 0
+                        return scale > 0 ? scale : 2
+                    }
                 ),
                 textLayoutManager: textView.textLayoutManager
             )
             connectTableViews(to: session.preview)
+            codeCopyButtons?.connect(to: session.preview)
         }
 
         private func connectTableViews(to preview: LivePreviewController?) {
@@ -360,6 +416,8 @@ private struct NoteTextView: UIViewControllerRepresentable {
         func teardown() {
             tableViews?.teardown()
             tableViews = nil
+            codeCopyButtons?.teardown()
+            codeCopyButtons = nil
             session.detach()
         }
 
@@ -429,8 +487,131 @@ private struct NoteTextView: UIViewControllerRepresentable {
             textView.typingAttributes = attributes
         }
 
-        func insertBlock(_ markdown: String) {
+        @discardableResult
+        func insertBlock(_ markdown: String) -> Bool {
             session.insertBlock(markdown)
+        }
+
+        // MARK: UITextDropDelegate
+
+        func textDroppableView(_ textDroppableView: any UIView & UITextDroppable, proposalForDrop drop: any UITextDropRequest) -> UITextDropProposal {
+            let providers = drop.dropSession.items.map(\.itemProvider)
+            if session.isEditable, providers.contains(where: MarkdownUITextView.isAttachableItemProvider) {
+                let proposal = UITextDropProposal(operation: .copy)
+                proposal.dropPerformer = .delegate
+                proposal.dropAction = .insert
+                return proposal
+            }
+            return UITextDropProposal(operation: drop.isSameView ? .move : .copy)
+        }
+
+        func textDroppableView(_ textDroppableView: any UIView & UITextDroppable, willPerformDrop drop: any UITextDropRequest) {
+            guard session.isEditable else { return }
+            let providers = drop.dropSession.items.map(\.itemProvider).filter(MarkdownUITextView.isAttachableItemProvider)
+            guard !providers.isEmpty else { return }
+            let location = drop.dropSession.location(in: textDroppableView)
+            _ = attachItemProviders(providers, dropLocation: location)
+        }
+
+        private func attachItemProviders(_ providers: [NSItemProvider], dropLocation: CGPoint?) -> Bool {
+            guard session.isEditable, !providers.isEmpty else { return false }
+            if let dropLocation, let textView {
+                // Resign any nested table field so document-level attachment insertion can proceed.
+                if session.commands?.isEditingTableCell == true, textView.becomeFirstResponder() {
+                    session.commands?.isEditingTableCell = false
+                }
+                if let position = textView.closestPosition(to: dropLocation) {
+                    let offset = textView.offset(from: textView.beginningOfDocument, to: position)
+                    let raw = NSRange(location: min(max(offset, 0), (textView.text as NSString).length), length: 0)
+                    let target = session.preview?.adjustedSelection(to: raw) ?? raw
+                    textView.selectedRange = target
+                }
+            }
+            let targetNoteID = session.note.id
+            let descriptors = providers.map { provider -> (provider: NSItemProvider, type: UTType, suggestedName: String?) in
+                let registered = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
+                let type: UTType
+                if let imageType = registered.first(where: { $0.conforms(to: .image) }) {
+                    type = imageType
+                } else if let dataType = registered.first(where: { $0 != .fileURL && $0.conforms(to: .data) }) {
+                    type = dataType
+                } else if let itemType = registered.first(where: { $0 != .fileURL }) {
+                    type = itemType
+                } else {
+                    type = .data
+                }
+                return (provider, type, provider.suggestedName)
+            }
+            Task { @MainActor [weak self] in
+                for item in descriptors {
+                    let outcome = await Self.loadItemProvider(item.provider, preferredType: item.type, suggestedName: item.suggestedName)
+                    guard let self, self.session.note.id == targetNoteID else { return }
+                    switch outcome {
+                    case .success(let file):
+                        _ = self.session.paste([file])
+                    case .failure(let error):
+                        self.session.onSaveError?(error.localizedDescription)
+                    }
+                }
+            }
+            return true
+        }
+
+        private static func loadItemProvider(
+            _ provider: NSItemProvider,
+            preferredType: UTType,
+            suggestedName: String?
+        ) async -> Result<PastedFile, AttachmentError> {
+            let fileOutcome: Result<PastedFile, AttachmentError> = await withCheckedContinuation { continuation in
+                _ = provider.loadFileRepresentation(forTypeIdentifier: preferredType.identifier) { url, error in
+                    guard error == nil, let url else {
+                        continuation.resume(returning: .failure(.unreadable))
+                        return
+                    }
+                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentTypeKey])
+                    if values?.isDirectory == true {
+                        continuation.resume(returning: .failure(.unreadable))
+                        return
+                    }
+                    if let size = values?.fileSize, size > AttachmentLimits.maxFileBytes * 2 {
+                        continuation.resume(returning: .failure(.tooLarge))
+                        return
+                    }
+                    // Copy bytes synchronously before returning, because the provider deletes `url` after this closure.
+                    guard let data = try? Data(contentsOf: url) else {
+                        continuation.resume(returning: .failure(.unreadable))
+                        return
+                    }
+                    let resolvedType = values?.contentType ?? UTType(filenameExtension: url.pathExtension) ?? preferredType
+                    let fallbackExt = resolvedType.preferredFilenameExtension ?? "bin"
+                    let baseName = (suggestedName?.isEmpty == false ? suggestedName! : url.lastPathComponent)
+                    let fileName = baseName.isEmpty ? "Attachment.\(fallbackExt)" : baseName
+                    continuation.resume(returning: .success(PastedFile(data: data, fileName: fileName, type: resolvedType)))
+                }
+            }
+            if case .success = fileOutcome { return fileOutcome }
+            if case .failure(.tooLarge) = fileOutcome { return fileOutcome }
+
+            return await withCheckedContinuation { continuation in
+                _ = provider.loadDataRepresentation(forTypeIdentifier: preferredType.identifier) { data, error in
+                    guard error == nil, let data else {
+                        continuation.resume(returning: .failure(.unreadable))
+                        return
+                    }
+                    if data.count > AttachmentLimits.maxFileBytes * 2 {
+                        continuation.resume(returning: .failure(.tooLarge))
+                        return
+                    }
+                    let ext = preferredType.preferredFilenameExtension ?? "bin"
+                    let name: String
+                    if let suggestedName, !suggestedName.isEmpty {
+                        name = (suggestedName as NSString).pathExtension.isEmpty ? "\(suggestedName).\(ext)" : suggestedName
+                    } else {
+                        name = preferredType.conforms(to: .image) ? "Pasted Image.\(ext)" : "Attachment.\(ext)"
+                    }
+                    continuation.resume(returning: .success(PastedFile(data: data, fileName: name, type: preferredType)))
+                }
+            }
         }
 
         func perform(_ command: MarkdownCommand) {
@@ -537,15 +718,36 @@ private struct NoteTextView: UIViewControllerRepresentable {
 /// A text view that passes clicks on a checklist box to the editor before it moves the caret.
 final class MarkdownNSTextView: NSTextView {
     var onCheckboxClick: ((CGPoint) -> Bool)?
-    /// Called with pasted pictures. Returns false when nothing took them, so the text view pastes normally.
+    /// Called with pasted or dropped pictures. Returns false when nothing took them, so the text view pastes normally.
     var onPaste: (([PastedFile]) -> Bool)?
     /// Called with local file URLs copied from Finder, read asynchronously off the main thread.
     var onPasteURLs: (([URL]) -> Bool)?
+    /// Called with local file URLs dropped onto the editor.
+    var onDropURLs: (([URL]) -> Bool)?
+    /// Called with promised files dropped from apps like Photos.
+    var onDropFilePromises: (([NSFilePromiseReceiver]) -> Bool)?
+    /// Moves the caret to the drop character offset before inserting dropped attachments.
+    var onDropAtLocation: ((Int) -> Void)?
     /// Called after every layout, so the editor can notice a change of width (a resized window).
     var onLayout: (() -> Void)?
     /// Called when the text view gains or loses the keyboard.
     var onFocusChange: (() -> Void)?
     private var isRepairingViewport = false
+
+    static let imagePasteboardTypes: [NSPasteboard.PasteboardType] = [
+        .png,
+        NSPasteboard.PasteboardType(UTType.jpeg.identifier),
+        NSPasteboard.PasteboardType(UTType.heic.identifier),
+        NSPasteboard.PasteboardType(UTType.gif.identifier),
+        .tiff
+    ]
+
+    func registerAttachmentDragTypes() {
+        let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map(NSPasteboard.PasteboardType.init(_:))
+        let existing = registeredDraggedTypes
+        let combined = existing + ([.fileURL] + Self.imagePasteboardTypes + promiseTypes).filter { !existing.contains($0) }
+        registerForDraggedTypes(combined)
+    }
 
     override func layout() {
         super.layout()
@@ -602,18 +804,75 @@ final class MarkdownNSTextView: NSTextView {
             if onPasteURLs != nil, board.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
                 return true
             }
-            if onPaste != nil, board.string(forType: .string) == nil, board.availableType(from: [.png, .tiff]) != nil {
+            if onPaste != nil, board.string(forType: .string) == nil, board.availableType(from: Self.imagePasteboardTypes) != nil {
                 return true
             }
         }
         return super.validateUserInterfaceItem(item)
     }
 
-    private static func pastedImages() -> [PastedFile]? {
-        let board = NSPasteboard.general
-        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+    private static func canAttachDrag(_ board: NSPasteboard) -> Bool {
+        if board.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) { return true }
+        if board.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil) { return true }
+        if board.string(forType: .string) == nil, board.availableType(from: imagePasteboardTypes) != nil { return true }
+        return false
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if isEditable, Self.canAttachDrag(sender.draggingPasteboard) {
+            _ = super.draggingEntered(sender)
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if isEditable, Self.canAttachDrag(sender.draggingPasteboard) {
+            _ = super.draggingUpdated(sender)
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if isEditable, Self.canAttachDrag(sender.draggingPasteboard) {
+            return true
+        }
+        return super.prepareForDragOperation(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        guard isEditable else { return super.performDragOperation(sender) }
+        let board = sender.draggingPasteboard
+        guard Self.canAttachDrag(board) else { return super.performDragOperation(sender) }
+
+        let dropPoint = convert(sender.draggingLocation, from: nil)
+        let insertionIndex = characterIndexForInsertion(at: dropPoint)
+        onDropAtLocation?(insertionIndex)
+
+        if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty, onDropURLs?(urls) == true {
+            return true
+        }
+        if let promises = board.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver],
+           !promises.isEmpty, onDropFilePromises?(promises) == true {
+            return true
+        }
+        if board.string(forType: .string) == nil,
+           let files = Self.pastedImages(from: board), !files.isEmpty,
+           onPaste?(files) == true {
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+
+    private static func pastedImages(from board: NSPasteboard = .general) -> [PastedFile]? {
+        for type in imagePasteboardTypes {
             guard let data = board.data(forType: type) else { continue }
             if type == .png { return [PastedFile(data: data, fileName: "Pasted Image.png", type: .png)] }
+            if type.rawValue == UTType.jpeg.identifier { return [PastedFile(data: data, fileName: "Pasted Image.jpg", type: .jpeg)] }
+            if type.rawValue == UTType.heic.identifier { return [PastedFile(data: data, fileName: "Pasted Image.heic", type: .heic)] }
+            if type.rawValue == UTType.gif.identifier { return [PastedFile(data: data, fileName: "Pasted Image.gif", type: .gif)] }
             // A screenshot or a copied picture often arrives as TIFF. PNG is smaller and understood everywhere.
             if let bitmap = NSBitmapImageRep(data: data), let png = bitmap.representation(using: .png, properties: [:]) {
                 return [PastedFile(data: png, fileName: "Pasted Image.png", type: .png)]
@@ -673,8 +932,11 @@ private struct NoteTextView: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.delegate = context.coordinator
+        textView.registerAttachmentDragTypes()
         context.coordinator.session.onSaveError = onSaveError
         context.coordinator.attach(to: textView, scrollView: scrollView)
+        commands?.handler = { [weak coordinator = context.coordinator] in coordinator?.perform($0) }
+        commands?.insert = { [weak coordinator = context.coordinator] in coordinator?.insertBlock($0) ?? false }
         if let initialSelection {
             textView.setSelectedRange(NSRange(location: min(initialSelection, textView.string.utf16.count), length: 0))
         }
@@ -692,7 +954,7 @@ private struct NoteTextView: NSViewRepresentable {
         session.refreshAttachmentsIfChanged()
         session.scenePhaseChanged(to: scenePhase)
         commands?.handler = { [weak coordinator = context.coordinator] in coordinator?.perform($0) }
-        commands?.insert = { [weak coordinator = context.coordinator] in coordinator?.insertBlock($0) }
+        commands?.insert = { [weak coordinator = context.coordinator] in coordinator?.insertBlock($0) ?? false }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
@@ -712,7 +974,14 @@ private struct NoteTextView: NSViewRepresentable {
         var openURL: OpenURLAction?
         private weak var textView: MarkdownNSTextView?
         private var tableViews: TableViewRegistry?
+        private var codeCopyButtons: CodeCopyButtonRegistry?
         private var scrollObserverTask: Task<Void, Never>?
+        private let filePromiseQueue: OperationQueue = {
+            let queue = OperationQueue()
+            queue.name = "Remarks.FilePromiseQueue"
+            queue.maxConcurrentOperationCount = 1
+            return queue
+        }()
 
         init(note: Note, commands: EditorCommands?, rendersMarkdown: Bool) {
             session = EditorSession(note: note, commands: commands, rendersMarkdown: rendersMarkdown)
@@ -728,8 +997,10 @@ private struct NoteTextView: NSViewRepresentable {
             tableViews?.onCellFocusChanged = { [weak commands = session.commands] focused in
                 commands?.isEditingTableCell = focused
             }
+            codeCopyButtons = CodeCopyButtonRegistry(container: textView)
             session.onPreviewChanged = { [weak self] preview in
                 self?.connectTableViews(to: preview)
+                self?.codeCopyButtons?.connect(to: preview)
             }
             textView.onFocusChange = { [weak self, weak textView] in
                 let isFocused = textView != nil && textView?.window?.firstResponder === textView
@@ -739,12 +1010,29 @@ private struct NoteTextView: NSViewRepresentable {
             textView.onLayout = { [weak self] in
                 self?.session.preview?.containerWidthMayHaveChanged()
                 self?.tableViews?.layoutDidChange()
+                self?.codeCopyButtons?.layoutDidChange()
             }
             textView.onPaste = { [weak self] files in self?.session.paste(files) ?? false }
             textView.onPasteURLs = { [weak self] urls in self?.session.paste(fileURLs: urls) ?? false }
+            textView.onDropURLs = { [weak self] urls in self?.session.paste(fileURLs: urls) ?? false }
+            textView.onDropFilePromises = { [weak self] promises in self?.receiveFilePromises(promises) ?? false }
+            textView.onDropAtLocation = { [weak self, weak textView] rawLocation in
+                guard let self, let textView else { return }
+                if self.session.commands?.isEditingTableCell == true,
+                   textView.window?.makeFirstResponder(textView) == true {
+                    self.session.commands?.isEditingTableCell = false
+                }
+                let length = textView.string.utf16.count
+                let clamped = rawLocation == NSNotFound
+                    ? textView.selectedRange().location
+                    : min(max(rawLocation, 0), length)
+                let raw = NSRange(location: clamped, length: 0)
+                let target = self.session.preview?.adjustedSelection(to: raw) ?? raw
+                textView.setSelectedRange(target)
+            }
             textView.onCheckboxClick = { [weak self] point in self?.handleClick(at: point) ?? false }
 
-            // Observe clip-view scrolling so newly visible tables are positioned as they scroll into view.
+            // Observe clip-view scrolling so newly visible tables and code blocks are positioned as they scroll into view.
             let clipView = scrollView.contentView
             scrollObserverTask?.cancel()
             scrollObserverTask = Task { @MainActor [weak self, weak clipView] in
@@ -753,6 +1041,9 @@ private struct NoteTextView: NSViewRepresentable {
                     guard !Task.isCancelled else { return }
                     if self?.session.preview?.hasTables == true {
                         self?.tableViews?.scheduleUpdate()
+                    }
+                    if self?.session.preview?.hasCodeBlocks == true {
+                        self?.codeCopyButtons?.scheduleUpdate()
                     }
                 }
             }
@@ -763,6 +1054,7 @@ private struct NoteTextView: NSViewRepresentable {
                     setText: { [weak textView] in textView?.string = $0 },
                     selection: { [weak textView] in textView?.selectedRange() ?? NSRange(location: 0, length: 0) },
                     isComposing: { [weak textView] in textView?.hasMarkedText() ?? false },
+                    unmarkText: { [weak textView] in textView?.unmarkText() },
                     applyEdit: { [weak self] in self?.replaceText($0) ?? false },
                     undoManager: { [weak textView] in textView?.undoManager },
                     applyFont: { [weak textView] in
@@ -775,11 +1067,16 @@ private struct NoteTextView: NSViewRepresentable {
                         textView?.isEditable = editable
                         self?.tableViews?.isEditable = editable
                     },
-                    focus: { [weak textView] in Task { @MainActor in textView?.window?.makeFirstResponder(textView) } }
+                    focus: { [weak textView] in Task { @MainActor in textView?.window?.makeFirstResponder(textView) } },
+                    displayScale: { [weak textView] in
+                        let scale = textView?.window?.backingScaleFactor ?? 0
+                        return scale > 0 ? scale : 2
+                    }
                 ),
                 textLayoutManager: textView.textLayoutManager
             )
             connectTableViews(to: session.preview)
+            codeCopyButtons?.connect(to: session.preview)
         }
 
         private func connectTableViews(to preview: LivePreviewController?) {
@@ -798,6 +1095,8 @@ private struct NoteTextView: NSViewRepresentable {
             scrollObserverTask = nil
             tableViews?.teardown()
             tableViews = nil
+            codeCopyButtons?.teardown()
+            codeCopyButtons = nil
             session.detach()
         }
 
@@ -851,8 +1150,68 @@ private struct NoteTextView: NSViewRepresentable {
             textView?.window?.makeFirstResponder(textView)
         }
 
-        func insertBlock(_ markdown: String) {
+        @discardableResult
+        func insertBlock(_ markdown: String) -> Bool {
             session.insertBlock(markdown)
+        }
+
+        private func receiveFilePromises(_ promises: [NSFilePromiseReceiver]) -> Bool {
+            guard session.isEditable, !promises.isEmpty else { return false }
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("RemarksDrop-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            } catch {
+                session.onSaveError?(error.localizedDescription)
+                return false
+            }
+            let targetNoteID = session.note.id
+            final class Counter: @unchecked Sendable {
+                private let lock = NSLock()
+                private var remaining: Int
+                init(_ count: Int) { self.remaining = count }
+                func decrement() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    remaining -= 1
+                    return remaining == 0
+                }
+            }
+            let counter = Counter(promises.count)
+            for promise in promises {
+                promise.receivePromisedFiles(atDestination: directory, options: [:], operationQueue: filePromiseQueue) { [weak self] url, error in
+                    let outcome: Result<PastedFile, AttachmentError>
+                    if error != nil {
+                        outcome = .failure(.unreadable)
+                    } else {
+                        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentTypeKey])
+                        if values?.isDirectory == true {
+                            outcome = .failure(.unreadable)
+                        } else if let size = values?.fileSize, size > AttachmentLimits.maxFileBytes * 2 {
+                            outcome = .failure(.tooLarge)
+                        } else if let data = try? Data(contentsOf: url) {
+                            let type = values?.contentType ?? UTType(filenameExtension: url.pathExtension) ?? .data
+                            outcome = .success(PastedFile(data: data, fileName: url.lastPathComponent, type: type))
+                        } else {
+                            outcome = .failure(.unreadable)
+                        }
+                    }
+                    try? FileManager.default.removeItem(at: url)
+                    if counter.decrement() {
+                        try? FileManager.default.removeItem(at: directory)
+                    }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.session.note.id == targetNoteID else { return }
+                        switch outcome {
+                        case .success(let file):
+                            _ = self.session.paste([file])
+                        case .failure(let error):
+                            self.session.onSaveError?(error.localizedDescription)
+                        }
+                    }
+                }
+            }
+            return true
         }
 
         private func apply(_ edit: TextEdit) { session.apply(edit) }

@@ -1,5 +1,7 @@
 import Testing
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import SwiftUI
 import SwiftData
 import RemarksCore
@@ -224,7 +226,10 @@ struct EditorPresentationTests {
         var performed = false
         var inserted = false
         commands.handler = { _ in performed = true }
-        commands.insert = { _ in inserted = true }
+        commands.insert = { _ in
+            inserted = true
+            return true
+        }
         commands.isEditingTableCell = true
         commands.perform(.bold)
         commands.insertBlock("wrong target")
@@ -535,8 +540,8 @@ struct EditorPresentationTests {
         #expect(trailingHit == NSRange(location: firstLineEnd, length: 0))
     }
 
-    @Test("Inline code uses the active code font and code theme color without a background box")
-    func inlineCodeUsesCodeFontAndCodeThemeColorWithoutBackground() throws {
+    @Test("Inline code uses the active code font, code theme keyword color, and inline-code marker")
+    func inlineCodeUsesCodeFontAndCodeThemeColorAndMarker() throws {
         let original = AppearanceModel.shared.settings
         defer { AppearanceModel.shared.settings = original }
 
@@ -555,12 +560,88 @@ struct EditorPresentationTests {
             let font = try #require(paragraph.attribute(.font, at: codeRange.location, effectiveRange: nil) as? EditorFont)
             let foreground = try #require(paragraph.attribute(.foregroundColor, at: codeRange.location, effectiveRange: nil) as? EditorColor)
             let background = paragraph.attribute(.backgroundColor, at: codeRange.location, effectiveRange: nil)
+            let marker = paragraph.attribute(LivePreviewController.inlineCodeKey, at: codeRange.location, effectiveRange: nil)
 
             #expect(font.fontName == EditorTheme.inlineCodeFont(matching: EditorTheme.proseFont).fontName)
             #expect(abs(font.pointSize - EditorTheme.inlineCodeFont(matching: EditorTheme.proseFont).pointSize) < 0.01)
             #expect(components(foreground) == components(EditorTheme.inlineCodeColor))
             #expect(components(foreground) == components(EditorTheme.color(for: .keyword)))
             #expect(background == nil)
+            #expect(marker != nil)
+        }
+    }
+
+    @Test("Inline code draws a rounded padded pill in the active code theme background in prose, headings, and checklists")
+    func inlineCodeDrawsRoundedCodeThemePillBehindText() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+
+        for theme in CodeTheme.builtIn {
+            var next = original
+            next.codeThemeID = theme.id
+            next.lineHeight = 2.0
+            AppearanceModel.shared.settings = next
+
+            let cases: [(name: String, source: String, expectChecklist: Bool)] = [
+                ("prose", "First `code`\nSecond line", false),
+                ("inline", "Before `code` after", false),
+                ("heading", "# Heading `code`", false),
+                ("checklist", "- [ ] Task `code`", true),
+            ]
+
+            for item in cases {
+                let (storage, preview) = fixture(item.source)
+                defer { withExtendedLifetime(preview) {} }
+                let manager = try #require(storage.textLayoutManagers.first)
+                manager.ensureLayout(for: storage.documentRange)
+
+                let firstFragment = try #require(manager.textLayoutFragment(for: storage.documentRange.location))
+                if item.expectChecklist {
+                    #expect(firstFragment is ChecklistFragment, "\(theme.id) \(item.name)")
+                } else {
+                    #expect(firstFragment is InlineCodeFragment, "\(theme.id) \(item.name)")
+                }
+
+                let pills = InlineCodeFragment.pillBounds(in: firstFragment)
+                let pill = try #require(pills.first, "\(theme.id) \(item.name) missing pill")
+                #expect(pill.width > 0 && pill.height > 0)
+
+                let containerWidth = try #require(manager.textContainer?.size.width)
+                let surface = firstFragment.renderingSurfaceBounds
+                #expect(surface.minX <= pill.minX + 0.001, "\(theme.id) \(item.name) surface leading")
+                #expect(surface.maxX >= pill.maxX - 0.001, "\(theme.id) \(item.name) surface trailing")
+
+                let localPill = pill.offsetBy(dx: firstFragment.layoutFragmentFrame.minX,
+                                              dy: firstFragment.layoutFragmentFrame.minY)
+                for dark in [false, true] {
+                    let snapshot = try renderFragments(
+                        [firstFragment],
+                        width: Int(ceil(containerWidth)),
+                        height: Int(ceil(firstFragment.layoutFragmentFrame.maxY)) + 16,
+                        dark: dark
+                    )
+                    let pillColor = resolvedRGB(EditorTheme.codeBackground, dark: dark)
+                    let editorColor = resolvedRGB(EditorTheme.editorBackground, dark: dark)
+                    #expect(pillColor != editorColor)
+
+                    let midY = Int(round(localPill.midY))
+                    let leadingPadX = Int(floor(localPill.minX)) + 1
+                    let trailingPadX = Int(ceil(localPill.maxX)) - 2
+                    expectPixel(snapshot.pixel(x: leadingPadX, y: midY), matches: pillColor, "\(theme.id) \(item.name) leading pill padding")
+                    expectPixel(snapshot.pixel(x: trailingPadX, y: midY), matches: pillColor, "\(theme.id) \(item.name) trailing pill padding")
+
+                    // Rounded top-left corner outside the 5pt radius stays editor background.
+                    expectPixel(snapshot.pixel(x: Int(floor(localPill.minX)), y: Int(floor(localPill.minY))), matches: editorColor, "\(theme.id) \(item.name) rounded corner")
+                    // Outside trailing edge stays editor background when no trailing word sits immediately adjacent.
+                    if item.name != "inline" {
+                        expectPixel(snapshot.pixel(x: Int(ceil(localPill.maxX)) + 2, y: midY), matches: editorColor, "\(theme.id) \(item.name) outside trailing")
+                    }
+                    // Extra lineHeight spacing below the pill stays editor background.
+                    if item.name == "prose" {
+                        expectPixel(snapshot.pixel(x: leadingPadX + 4, y: Int(ceil(localPill.maxY)) + 4), matches: editorColor, "\(theme.id) \(item.name) lineSpacing gap")
+                    }
+                }
+            }
         }
     }
 
@@ -594,7 +675,555 @@ struct EditorPresentationTests {
         #expect(trailingCaret == NSRange(location: (markdown as NSString).length, length: 0))
     }
 
+    @Test("Inserting an attachment block unmarks active composition and honors read-only or table cell focus")
+    func insertBlockUnmarksCompositionAndHonorsGuards() throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let note = Library(context: store.mainContext).createNote(body: "Hello")
+        try store.mainContext.save()
+
+        let commands = EditorCommands()
+        let session = EditorSession(note: note, commands: commands, rendersMarkdown: false)
+        var editorText = "Hello"
+        var selection = NSRange(location: 5, length: 0)
+        var composing = true
+        var unmarked = false
+
+        session.attach(
+            host: .init(
+                text: { editorText },
+                setText: { editorText = $0 },
+                selection: { selection },
+                isComposing: { composing },
+                unmarkText: {
+                    unmarked = true
+                    composing = false
+                },
+                applyEdit: { edit in
+                    editorText = (editorText as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
+                    selection = edit.selection
+                    return true
+                },
+                undoManager: { nil },
+                applyFont: {},
+                applyBodyStyle: {},
+                setEditable: { _ in },
+                focus: {}
+            ),
+            textLayoutManager: nil
+        )
+        commands.insert = { session.insertBlock($0) }
+
+        let block = "[Doc.pdf](attachment://11111111-1111-1111-1111-111111111111)"
+        #expect(commands.insertBlock(block) == true)
+        #expect(unmarked == true)
+        #expect(editorText.contains(block))
+
+        commands.isEditingTableCell = true
+        #expect(commands.insertBlock("[Blocked.pdf](attachment://22222222-2222-2222-2222-222222222222)") == false)
+        commands.isEditingTableCell = false
+
+        commands.isReadOnly = true
+        #expect(commands.insertBlock("[ReadOnly.pdf](attachment://33333333-3333-3333-3333-333333333333)") == false)
+    }
+
+    @Test("Adding multiple image attachments sequentially while unfocused attaches all of them in order")
+    func addingMultipleImagesSequentiallyAttachesAllInOrder() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let note = Library(context: store.mainContext).createNote(body: "Intro\n")
+        try store.mainContext.save()
+
+        @MainActor
+        final class Box {
+            var commands: EditorCommands?
+        }
+        let box = Box()
+
+        struct Harness: View {
+            let note: Note
+            let box: Box
+            @State private var commands = EditorCommands()
+
+            var body: some View {
+                EditorViewport {
+                    NoteEditor(note: note, commands: commands)
+                }
+                .attachmentPickers(for: note, commands: commands)
+                .onAppear { box.commands = commands }
+            }
+        }
+
+        #if canImport(UIKit)
+        let host = UIHostingController(rootView: Harness(note: note, box: box).modelContainer(store))
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        for _ in 0..<8 where box.commands?.insert == nil {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #else
+        let host = NSHostingView(rootView: Harness(note: note, box: box).modelContainer(store).frame(width: 520, height: 420))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        for _ in 0..<8 where box.commands?.insert == nil {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #endif
+
+        let commands = try #require(box.commands)
+        #expect(commands.insert != nil)
+
+        let cgContext = try #require(CGContext(
+            data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        let pngData = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(pngData, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try #require(cgContext.makeImage()), nil)
+        CGImageDestinationFinalize(dest)
+        let imageData = pngData as Data
+
+        let files = [
+            PastedFile(data: imageData, fileName: "Photo1.png", type: .png),
+            PastedFile(data: imageData, fileName: "Photo2.png", type: .png),
+            PastedFile(data: imageData, fileName: "Photo3.png", type: .png),
+        ]
+        commands.pasted(files)
+
+        for _ in 0..<25 where (note.attachments ?? []).count < 3 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let attachments = note.attachments ?? []
+        #expect(attachments.count == 3)
+        let first = try #require(attachments.first { $0.fileName == "Photo1.png" })
+        let second = try #require(attachments.first { $0.fileName == "Photo2.png" })
+        let third = try #require(attachments.first { $0.fileName == "Photo3.png" })
+        let m1 = AttachmentStore.markdown(for: first)
+        let m2 = AttachmentStore.markdown(for: second)
+        let m3 = AttachmentStore.markdown(for: third)
+        #expect(note.body.contains(m1))
+        #expect(note.body.contains(m2))
+        #expect(note.body.contains(m3))
+        let r1 = try #require(note.body.range(of: m1))
+        let r2 = try #require(note.body.range(of: m2))
+        let r3 = try #require(note.body.range(of: m3))
+        #expect(r1.lowerBound < r2.lowerBound)
+        #expect(r2.lowerBound < r3.lowerBound)
+    }
+
+    @Test("Fenced code blocks and incomplete tables align with text margins and draw the active code theme card")
+    func codeBlockAndIncompleteTableCardsAlignWithTextMarginsAndDrawThemeBackground() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+
+        let cases: [(name: String, source: String, expectedFragments: Int)] = [
+            ("fenced code", "Before\n```swift\nlet value = 1\n```\nAfter", 3),
+            ("incomplete table", "Before\n| A | B |\n| 1 | 2 |\nAfter", 2),
+        ]
+
+        for theme in CodeTheme.builtIn {
+            var next = original
+            next.codeThemeID = theme.id
+            AppearanceModel.shared.settings = next
+
+            for item in cases {
+                let (storage, preview) = fixture(item.source)
+                defer { withExtendedLifetime(preview) {} }
+                let manager = try #require(storage.textLayoutManagers.first)
+                manager.ensureLayout(for: storage.documentRange)
+
+                var fragments: [CodeBlockFragment] = []
+                manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+                    if let code = fragment as? CodeBlockFragment { fragments.append(code) }
+                    return true
+                }
+                #expect(fragments.count == item.expectedFragments, "\(theme.id) \(item.name)")
+
+                let containerWidth = try #require(manager.textContainer?.size.width)
+                let padding = try #require(manager.textContainer?.lineFragmentPadding)
+                for fragment in fragments {
+                    let frame = fragment.layoutFragmentFrame
+                    let surface = fragment.renderingSurfaceBounds
+                    #expect(surface.minX <= padding - frame.minX + 0.001, "\(theme.id) \(item.name) leading surface")
+                    #expect(surface.maxX >= containerWidth - padding - frame.minX - 0.001, "\(theme.id) \(item.name) trailing surface")
+                }
+
+                for index in fragments.indices.dropFirst() {
+                    #expect(abs(fragments[index - 1].layoutFragmentFrame.maxY - fragments[index].layoutFragmentFrame.minY) < 0.01)
+                }
+
+                let first = try #require(fragments.first)
+                let last = try #require(fragments.last)
+                for dark in [false, true] {
+                    let snapshot = try renderFragments(fragments, width: Int(ceil(containerWidth)),
+                                                       height: Int(ceil(last.layoutFragmentFrame.maxY)) + 16, dark: dark)
+                    let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: dark)
+                    let editorColor = resolvedRGB(EditorTheme.editorBackground, dark: dark)
+                    #expect(cardColor != editorColor)
+
+                    let topY = Int(floor(first.layoutFragmentFrame.minY + LivePreviewController.cardMargin))
+                    let bottomY = Int(ceil(last.layoutFragmentFrame.maxY - LivePreviewController.cardMargin))
+                    let midX = Int(containerWidth / 2)
+
+                    // Interior top and bottom card padding must show the active code theme background.
+                    expectPixel(snapshot.pixel(x: midX, y: topY + 2), matches: cardColor, "\(theme.id) \(item.name) top padding")
+                    expectPixel(snapshot.pixel(x: midX, y: bottomY - 2), matches: cardColor, "\(theme.id) \(item.name) bottom padding")
+
+                    // Interior boundary between consecutive lines must have no gap or hairline seam.
+                    let seamY = Int(round(first.layoutFragmentFrame.maxY))
+                    expectPixel(snapshot.pixel(x: midX, y: seamY), matches: cardColor, "\(theme.id) \(item.name) seam")
+
+                    // Outer vertical margins, side gutters outside text margins, and rounded corner cutoffs stay at editor background.
+                    expectPixel(snapshot.pixel(x: midX, y: max(0, topY - 2)), matches: editorColor, "\(theme.id) \(item.name) above card")
+                    expectPixel(snapshot.pixel(x: midX, y: bottomY + 2), matches: editorColor, "\(theme.id) \(item.name) below card")
+                    expectPixel(snapshot.pixel(x: 1, y: Int(first.layoutFragmentFrame.midY)), matches: editorColor, "\(theme.id) \(item.name) left gutter")
+                    expectPixel(snapshot.pixel(x: Int(containerWidth) - 2, y: Int(first.layoutFragmentFrame.midY)), matches: editorColor, "\(theme.id) \(item.name) right gutter")
+                    expectPixel(snapshot.pixel(x: Int(padding), y: topY), matches: editorColor, "\(theme.id) \(item.name) top-left rounded corner")
+                    expectPixel(snapshot.pixel(x: Int(containerWidth - padding) - 1, y: topY), matches: editorColor, "\(theme.id) \(item.name) top-right rounded corner")
+                }
+            }
+        }
+    }
+
+    @Test("Closed trailing newline leaves the empty EOF line outside the card while unclosed blocks keep it inside")
+    func codeBlockCardTrailingNewlineDependsOnWhetherFenceIsClosed() throws {
+        // 1. Closed block ending with a newline puts an empty prose line at EOF outside the card.
+        do {
+            let (storage, preview) = fixture("```swift\nlet value = 1\n```\n")
+            defer { withExtendedLifetime(preview) {} }
+            let manager = try #require(storage.textLayoutManagers.first)
+            manager.ensureLayout(for: storage.documentRange)
+
+            var fragments: [CodeBlockFragment] = []
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+                if let code = fragment as? CodeBlockFragment { fragments.append(code) }
+                return true
+            }
+            #expect(fragments.count == 3)
+            let last = try #require(fragments.last)
+            let realLine = try #require(last.textLineFragments.last { $0.characterRange.length > 0 })
+            let emptyLine = try #require(last.textLineFragments.last)
+            #expect(emptyLine.characterRange.length == 0)
+
+            let containerWidth = try #require(manager.textContainer?.size.width)
+            let snapshot = try renderFragments(fragments, width: Int(ceil(containerWidth)),
+                                               height: Int(ceil(last.layoutFragmentFrame.maxY)) + 16, dark: false)
+            let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: false)
+            let editorColor = resolvedRGB(EditorTheme.editorBackground, dark: false)
+            let midX = Int(containerWidth / 2)
+
+            let inClosingPaddingY = Int(floor(last.layoutFragmentFrame.minY + realLine.typographicBounds.maxY + 2))
+            let inEmptyProseLineY = Int(floor(last.layoutFragmentFrame.minY + emptyLine.typographicBounds.maxY - 2))
+            expectPixel(snapshot.pixel(x: midX, y: inClosingPaddingY), matches: cardColor, "closing fence bottom padding")
+            expectPixel(snapshot.pixel(x: midX, y: inEmptyProseLineY), matches: editorColor, "empty EOF prose line")
+        }
+
+        // 2. Unclosed block ending with a newline keeps the empty next code line inside the card.
+        do {
+            let (storage, preview) = fixture("```swift\nlet value = 1\n")
+            defer { withExtendedLifetime(preview) {} }
+            let manager = try #require(storage.textLayoutManagers.first)
+            manager.ensureLayout(for: storage.documentRange)
+
+            var fragments: [CodeBlockFragment] = []
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+                if let code = fragment as? CodeBlockFragment { fragments.append(code) }
+                return true
+            }
+            #expect(fragments.count == 2)
+            let last = try #require(fragments.last)
+            let emptyLine = try #require(last.textLineFragments.last)
+            #expect(emptyLine.characterRange.length == 0)
+
+            let containerWidth = try #require(manager.textContainer?.size.width)
+            let snapshot = try renderFragments(fragments, width: Int(ceil(containerWidth)),
+                                               height: Int(ceil(last.layoutFragmentFrame.maxY)) + 16, dark: false)
+            let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: false)
+            let midX = Int(containerWidth / 2)
+
+            let inOpenCodeLineY = Int(floor(last.layoutFragmentFrame.minY + emptyLine.typographicBounds.maxY - 2))
+            expectPixel(snapshot.pixel(x: midX, y: inOpenCodeLineY), matches: cardColor, "unclosed empty code line stays in card")
+        }
+
+        // 3. Single-line unclosed block renders a complete rounded card with top and bottom padding.
+        do {
+            let (storage, preview) = fixture("```swift")
+            defer { withExtendedLifetime(preview) {} }
+            let manager = try #require(storage.textLayoutManagers.first)
+            manager.ensureLayout(for: storage.documentRange)
+
+            var fragments: [CodeBlockFragment] = []
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+                if let code = fragment as? CodeBlockFragment { fragments.append(code) }
+                return true
+            }
+            #expect(fragments.count == 1)
+            let only = try #require(fragments.first)
+            let containerWidth = try #require(manager.textContainer?.size.width)
+            let padding = try #require(manager.textContainer?.lineFragmentPadding)
+            let snapshot = try renderFragments(fragments, width: Int(ceil(containerWidth)),
+                                               height: Int(ceil(only.layoutFragmentFrame.maxY)) + 16, dark: false)
+            let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: false)
+            let editorColor = resolvedRGB(EditorTheme.editorBackground, dark: false)
+            let midX = Int(containerWidth / 2)
+            let topY = Int(floor(only.layoutFragmentFrame.minY + LivePreviewController.cardMargin))
+            let bottomY = Int(ceil(only.layoutFragmentFrame.maxY - LivePreviewController.cardMargin))
+
+            expectPixel(snapshot.pixel(x: midX, y: topY + 2), matches: cardColor, "single-line top padding")
+            expectPixel(snapshot.pixel(x: midX, y: bottomY - 2), matches: cardColor, "single-line bottom padding")
+            expectPixel(snapshot.pixel(x: Int(padding), y: topY), matches: editorColor, "single-line rounded top-left")
+            expectPixel(snapshot.pixel(x: Int(padding), y: bottomY - 1), matches: editorColor, "single-line rounded bottom-left")
+        }
+    }
+
+    @Test("Appearance settings preview draws the active code theme card behind its code block")
+    func appearancePreviewDrawsCodeThemeCardBackground() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+
+        for theme in CodeTheme.builtIn {
+            var next = original
+            next.codeThemeID = theme.id
+            AppearanceModel.shared.settings = next
+
+            for dark in [false, true] {
+                let snapshot = try renderAppearancePreview(revision: AppearanceModel.shared.revision, width: 340, dark: dark)
+                let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: dark)
+                let canvasColor = resolvedRGB(EditorTheme.editorBackground, dark: dark)
+                #expect(cardColor != canvasColor)
+
+                // At x = width - 14 (inside the flat top/bottom edges of the 10pt-rounded card and clear of short sample lines),
+                // every row from topCardRow to bottomCardRow must have the active code theme card background.
+                let edgeInsetX = snapshot.width - 14
+                let cardRows = (0..<snapshot.height).filter { y in
+                    let p = snapshot.pixel(x: edgeInsetX, y: y)
+                    return max(abs(Int(p.0) - Int(cardColor.0)),
+                               max(abs(Int(p.1) - Int(cardColor.1)),
+                                   abs(Int(p.2) - Int(cardColor.2)))) <= 4
+                }
+                let topCardRow = try #require(cardRows.first, "\(theme.id) dark=\(dark) missing code theme card background in preview")
+                let bottomCardRow = try #require(cardRows.last)
+                let midCardRow = (topCardRow + bottomCardRow) / 2
+
+                expectPixel(snapshot.pixel(x: 6, y: midCardRow), matches: cardColor, "\(theme.id) dark=\(dark) preview leading inset")
+                expectPixel(snapshot.pixel(x: snapshot.width - 7, y: midCardRow), matches: cardColor, "\(theme.id) dark=\(dark) preview trailing inset")
+                expectPixel(snapshot.pixel(x: edgeInsetX, y: max(0, topCardRow - 2)), matches: canvasColor, "\(theme.id) dark=\(dark) prose above card")
+                expectPixel(snapshot.pixel(x: 0, y: topCardRow), matches: canvasColor, "\(theme.id) dark=\(dark) preview top-left corner")
+                expectPixel(snapshot.pixel(x: snapshot.width - 1, y: topCardRow), matches: canvasColor, "\(theme.id) dark=\(dark) preview top-right corner")
+                expectPixel(snapshot.pixel(x: 0, y: bottomCardRow), matches: canvasColor, "\(theme.id) dark=\(dark) preview bottom-left corner")
+                expectPixel(snapshot.pixel(x: snapshot.width - 1, y: bottomCardRow), matches: canvasColor, "\(theme.id) dark=\(dark) preview bottom-right corner")
+            }
+        }
+    }
+
+    private func renderAppearancePreview(revision: Int, width: CGFloat, dark: Bool) throws -> BitmapSnapshot {
+        let view = AppearancePreview(revision: revision)
+            .frame(width: width)
+            .background(Color(EditorTheme.editorBackground))
+            .environment(\.colorScheme, dark ? .dark : .light)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1
+
+        var rendered: CGImage?
+        #if canImport(UIKit)
+        UITraitCollection(userInterfaceStyle: dark ? .dark : .light).performAsCurrent {
+            rendered = renderer.cgImage
+        }
+        #else
+        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            rendered = renderer.cgImage
+        }
+        #endif
+
+        let cgImage = try #require(rendered)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: cgImage.width * cgImage.height * 4)
+        let context = try #require(CGContext(
+            data: &pixels,
+            width: cgImage.width,
+            height: cgImage.height,
+            bitsPerComponent: 8,
+            bytesPerRow: cgImage.width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+        return BitmapSnapshot(width: cgImage.width, height: cgImage.height, pixels: pixels)
+    }
+
+    private struct BitmapSnapshot {
+        let width: Int
+        let height: Int
+        let pixels: [UInt8]
+
+        func pixel(x: Int, y: Int) -> (UInt8, UInt8, UInt8) {
+            let cx = min(max(x, 0), width - 1)
+            let cy = min(max(y, 0), height - 1)
+            let offset = (cy * width + cx) * 4
+            return (pixels[offset], pixels[offset + 1], pixels[offset + 2])
+        }
+    }
+
+    private func renderFragments(_ fragments: [NSTextLayoutFragment], width: Int, height: Int, dark: Bool) throws -> BitmapSnapshot {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let context = try #require(CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+
+        func drawAll() {
+            context.setFillColor(EditorTheme.editorBackground.cgColor)
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            for fragment in fragments {
+                fragment.draw(at: fragment.layoutFragmentFrame.origin, in: context)
+            }
+        }
+
+        #if canImport(UIKit)
+        UITraitCollection(userInterfaceStyle: dark ? .dark : .light).performAsCurrent {
+            UIGraphicsPushContext(context)
+            drawAll()
+            UIGraphicsPopContext()
+        }
+        #else
+        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            drawAll()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        #endif
+        return BitmapSnapshot(width: width, height: height, pixels: pixels)
+    }
+
+    private func resolvedRGB(_ color: EditorColor, dark: Bool) -> (UInt8, UInt8, UInt8) {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var components: [CGFloat] = [0, 0, 0, 1]
+        #if canImport(UIKit)
+        let resolved = color.resolvedColor(with: UITraitCollection(userInterfaceStyle: dark ? .dark : .light))
+        if let converted = resolved.cgColor.converted(to: colorSpace, intent: .defaultIntent, options: nil),
+           let values = converted.components, values.count >= 3 {
+            components = values
+        }
+        #else
+        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            if let converted = color.cgColor.converted(to: colorSpace, intent: .defaultIntent, options: nil),
+               let values = converted.components, values.count >= 3 {
+                components = values
+            }
+        }
+        #endif
+        return (
+            UInt8((min(max(components[0], 0), 1) * 255).rounded()),
+            UInt8((min(max(components[1], 0), 1) * 255).rounded()),
+            UInt8((min(max(components[2], 0), 1) * 255).rounded())
+        )
+    }
+
+    private func expectPixel(_ actual: (UInt8, UInt8, UInt8), matches expected: (UInt8, UInt8, UInt8),
+                             _ context: String, sourceLocation: SourceLocation = #_sourceLocation) {
+        let diff = max(abs(Int(actual.0) - Int(expected.0)),
+                       max(abs(Int(actual.1) - Int(expected.1)),
+                           abs(Int(actual.2) - Int(expected.2))))
+        #expect(diff <= 4, "\(context): expected \(expected), got \(actual)", sourceLocation: sourceLocation)
+    }
+
     #if canImport(UIKit)
+    @Test("Appearance settings preview sits directly on the grouped Form background without an extra cell box")
+    func appearanceSettingsPreviewRowHasNoCellBoxAndContrastsWithStandardDarkCard() async throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        var next = original
+        next.codeThemeID = CodeTheme.standard.id
+        AppearanceModel.shared.settings = next
+
+        for dark in [false, true] {
+            let host = UIHostingController(rootView: NavigationStack {
+                AppearanceSettingsView()
+            })
+            host.overrideUserInterfaceStyle = dark ? .dark : .light
+            let presenter = UIViewController()
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+            let window = UIWindow(windowScene: scene)
+            window.overrideUserInterfaceStyle = dark ? .dark : .light
+            window.rootViewController = presenter
+            window.isHidden = false
+            defer {
+                presenter.dismiss(animated: false)
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+
+            presenter.present(host, animated: false)
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+            host.view.layoutIfNeeded()
+
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let image = UIGraphicsImageRenderer(size: host.view.bounds.size, format: format).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let cgImage = try #require(image.cgImage)
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            var pixels = [UInt8](repeating: 0, count: cgImage.width * cgImage.height * 4)
+            let context = try #require(CGContext(
+                data: &pixels,
+                width: cgImage.width,
+                height: cgImage.height,
+                bitsPerComponent: 8,
+                bytesPerRow: cgImage.width * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+            let snapshot = BitmapSnapshot(width: cgImage.width, height: cgImage.height, pixels: pixels)
+
+            let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: dark)
+            let cardX = snapshot.width - 50
+            // Scan only the Preview section (top half of the sheet) for the Standard code card.
+            let cardRows = (0..<(snapshot.height / 2)).filter { y in
+                let p = snapshot.pixel(x: cardX, y: y)
+                return max(abs(Int(p.0) - Int(cardColor.0)),
+                           max(abs(Int(p.1) - Int(cardColor.1)),
+                               abs(Int(p.2) - Int(cardColor.2)))) <= 4
+            }
+            let lastCardRow = try #require(cardRows.last, "dark=\(dark) Preview card row not found")
+            let midRow = try #require(cardRows.dropFirst(cardRows.count / 2).first)
+
+            // Directly below the code card (inside AppearancePreview's vertical padding), the row must show the
+            // grouped Form backdrop itself rather than an extra opaque cell background.
+            let formBackdrop = snapshot.pixel(x: 6, y: midRow)
+            let rowBottomPadding = snapshot.pixel(x: snapshot.width / 2, y: lastCardRow + 2)
+            expectPixel(rowBottomPadding, matches: formBackdrop, "dark=\(dark) Preview sits directly on Form backdrop")
+
+            if dark {
+                let diff = max(abs(Int(formBackdrop.0) - Int(cardColor.0)),
+                               max(abs(Int(formBackdrop.1) - Int(cardColor.1)),
+                                   abs(Int(formBackdrop.2) - Int(cardColor.2))))
+                #expect(diff >= 12, "Preview backdrop \(formBackdrop) blends with Standard dark code card \(cardColor)")
+            }
+        }
+    }
+
     @Test(arguments: ["```", "```\n", "```\n\n```\n", "```swift\nlet value = 1\n```"])
     func firstCodeCaretIsInsideNativeFragment(source: String) throws {
         let view = UITextView(usingTextLayoutManager: true)
@@ -1074,6 +1703,503 @@ struct EditorPresentationTests {
         #expect(remaining.allSatisfy { $0.deletedAt == nil })
     }
     #endif
+
+    @Test("Checklist checkmark uses white ink in light mode, black ink in dark mode, and switches when contrast requires it")
+    func checklistCheckmarkContrastsWithAccentFill() throws {
+        #if canImport(UIKit)
+        let navy = UIColor(red: 10.0 / 255.0, green: 48.0 / 255.0, blue: 105.0 / 255.0, alpha: 1)
+
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            let blueFg = EditorTheme.contrastingForeground(over: .systemBlue)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            #expect(blueFg.getRed(&r, green: &g, blue: &b, alpha: &a))
+            #expect(r == 1 && g == 1 && b == 1)
+
+            let yellowFg = EditorTheme.contrastingForeground(over: .systemYellow)
+            #expect(yellowFg.getRed(&r, green: &g, blue: &b, alpha: &a))
+            #expect(r == 0 && g == 0 && b == 0)
+        }
+
+        UITraitCollection(userInterfaceStyle: .dark).performAsCurrent {
+            let blueFg = EditorTheme.contrastingForeground(over: .systemBlue)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            #expect(blueFg.getRed(&r, green: &g, blue: &b, alpha: &a))
+            #expect(r == 0 && g == 0 && b == 0)
+
+            let navyFg = EditorTheme.contrastingForeground(over: navy)
+            #expect(navyFg.getRed(&r, green: &g, blue: &b, alpha: &a))
+            #expect(r == 1 && g == 1 && b == 1)
+        }
+
+        let (storage, preview) = fixture("- [x] Done")
+        defer { withExtendedLifetime(preview) {} }
+        let manager = try #require(storage.textLayoutManagers.first)
+        manager.ensureLayout(for: storage.documentRange)
+        var checklistFragment: ChecklistFragment?
+        manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+            if let checklist = fragment as? ChecklistFragment {
+                checklistFragment = checklist
+                return false
+            }
+            return true
+        }
+        let fragment = try #require(checklistFragment)
+        let box = fragment.checkboxBounds
+        let width = Int(ceil(max(box.maxX, fragment.layoutFragmentFrame.maxX))) + 16
+        let height = Int(ceil(max(box.maxY, fragment.layoutFragmentFrame.maxY))) + 16
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
+
+        func checkmarkStrokePixel(in style: UIUserInterfaceStyle) throws -> (UInt8, UInt8, UInt8) {
+            let image = renderer.image { rendererContext in
+                UITraitCollection(userInterfaceStyle: style).performAsCurrent {
+                    (style == .dark ? UIColor.black : UIColor.white).setFill()
+                    rendererContext.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                    fragment.draw(at: fragment.layoutFragmentFrame.origin, in: rendererContext.cgContext)
+                }
+            }
+            let cgImage = try #require(image.cgImage)
+            let bytesPerRow = width * 4
+            var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+            let bitmap = try #require(CGContext(
+                data: &pixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            bitmap.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            let px = Int(round(box.minX + box.width * 0.43))
+            let py = Int(round(box.minY + box.width * 0.71))
+            let offset = (py * width + px) * 4
+            return (pixels[offset], pixels[offset + 1], pixels[offset + 2])
+        }
+
+        let lightPixel = try checkmarkStrokePixel(in: .light)
+        #expect(lightPixel.0 > 200 && lightPixel.1 > 200 && lightPixel.2 > 200)
+
+        let darkPixel = try checkmarkStrokePixel(in: .dark)
+        #expect(darkPixel.0 < 55 && darkPixel.1 < 55 && darkPixel.2 < 55)
+        #else
+        let navy = NSColor(srgbRed: 10.0 / 255.0, green: 48.0 / 255.0, blue: 105.0 / 255.0, alpha: 1)
+        NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+            let blueFg = EditorTheme.contrastingForeground(over: .systemBlue).usingColorSpace(.sRGB)
+            #expect(blueFg?.redComponent == 1 && blueFg?.greenComponent == 1 && blueFg?.blueComponent == 1)
+            let yellowFg = EditorTheme.contrastingForeground(over: .systemYellow).usingColorSpace(.sRGB)
+            #expect(yellowFg?.redComponent == 0 && yellowFg?.greenComponent == 0 && yellowFg?.blueComponent == 0)
+        }
+        NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance {
+            let blueFg = EditorTheme.contrastingForeground(over: .systemBlue).usingColorSpace(.sRGB)
+            #expect(blueFg?.redComponent == 0 && blueFg?.greenComponent == 0 && blueFg?.blueComponent == 0)
+            let navyFg = EditorTheme.contrastingForeground(over: navy).usingColorSpace(.sRGB)
+            #expect(navyFg?.redComponent == 1 && navyFg?.greenComponent == 1 && navyFg?.blueComponent == 1)
+        }
+        #endif
+    }
+
+    @Test("LivePreviewController computes code block copy placements, extracts body without fences, and excludes incomplete tables")
+    func codeBlockCopyPlacementsAndBodyExtraction() throws {
+        // 1. Closed block: placement lies in top-right of card above the first code line, body drops fence-separator newline.
+        do {
+            let source = "Before\n```swift\nlet answer = 42\nprint(answer)\n```\nAfter"
+            let (storage, preview) = fixture(source)
+            defer { withExtendedLifetime(preview) {} }
+            let manager = try #require(storage.textLayoutManagers.first)
+            manager.ensureLayout(for: storage.documentRange)
+
+            let placements = preview.copyButtonPlacements(forcingLayout: true)
+            #expect(placements.count == 1)
+            let placement = try #require(placements.first)
+            #expect(placement.isEmpty == false)
+            #expect(preview.codeBody(forBlockID: placement.id) == "let answer = 42\nprint(answer)")
+
+            var codeFragments: [CodeBlockFragment] = []
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+                if let code = fragment as? CodeBlockFragment { codeFragments.append(code) }
+                return true
+            }
+            let openFragment = try #require(codeFragments.first)
+            let firstCodeFragment = try #require(codeFragments.dropFirst().first)
+            let cardInContainer = openFragment.cardBounds.offsetBy(
+                dx: openFragment.layoutFragmentFrame.minX,
+                dy: openFragment.layoutFragmentFrame.minY
+            )
+            #expect(cardInContainer.contains(placement.frame))
+            #expect(placement.frame.maxY <= firstCodeFragment.layoutFragmentFrame.minY + 1)
+        }
+
+        // 2. Intentional blank line before closing fence preserves one trailing newline; CRLF strips CRLF cleanly.
+        do {
+            let (blankStorage, blankPreview) = fixture("```python\nx = 1\n\n```")
+            defer { withExtendedLifetime((blankStorage, blankPreview)) {} }
+            let id = try #require(blankPreview.copyButtonPlacements(forcingLayout: true).first?.id)
+            #expect(blankPreview.codeBody(forBlockID: id) == "x = 1\n")
+
+            let (crlfStorage, crlfPreview) = fixture("```sh\r\necho hi\r\n```")
+            defer { withExtendedLifetime((crlfStorage, crlfPreview)) {} }
+            let crlfID = try #require(crlfPreview.copyButtonPlacements(forcingLayout: true).first?.id)
+            #expect(crlfPreview.codeBody(forBlockID: crlfID) == "echo hi")
+        }
+
+        // 3. Tilde fences and unclosed blocks still expose code bodies cleanly.
+        do {
+            let (tildeStorage, tildePreview) = fixture("~~~js\nconst x = 1\n~~~")
+            defer { withExtendedLifetime((tildeStorage, tildePreview)) {} }
+            let tildeID = try #require(tildePreview.copyButtonPlacements(forcingLayout: true).first?.id)
+            #expect(tildePreview.codeBody(forBlockID: tildeID) == "const x = 1")
+
+            let (unclosedStorage, unclosedPreview) = fixture("```swift\nlet x = 1")
+            defer { withExtendedLifetime((unclosedStorage, unclosedPreview)) {} }
+            let unclosedID = try #require(unclosedPreview.copyButtonPlacements(forcingLayout: true).first?.id)
+            #expect(unclosedPreview.codeBody(forBlockID: unclosedID) == "let x = 1")
+        }
+
+        // 4. Empty code block reports isEmpty == true and "" body; incomplete table produces zero placements.
+        do {
+            let (emptyStorage, emptyPreview) = fixture("```swift\n```")
+            defer { withExtendedLifetime((emptyStorage, emptyPreview)) {} }
+            let emptyPlacement = try #require(emptyPreview.copyButtonPlacements(forcingLayout: true).first)
+            #expect(emptyPlacement.isEmpty)
+            #expect(emptyPreview.codeBody(forBlockID: emptyPlacement.id) == "")
+
+            let (tableStorage, tablePreview) = fixture("Intro\n| A | B |\n| 1 | 2 |\nOutro")
+            defer { withExtendedLifetime((tableStorage, tablePreview)) {} }
+            #expect(tablePreview.copyButtonPlacements(forcingLayout: true).isEmpty)
+        }
+
+        // 5. Editing above or inside a code block preserves its block ID across edits.
+        do {
+            let (content, preview) = fixture("Head\n\n```swift\nlet a = 1\n```\n\n```python\nx = 2\n```")
+            defer { withExtendedLifetime(preview) {} }
+            let backing = try #require(content.textStorage)
+            let initial = preview.copyButtonPlacements(forcingLayout: true)
+            #expect(initial.count == 2)
+            let firstID = initial[0].id
+            let secondID = initial[1].id
+            #expect(firstID != secondID)
+
+            backing.replaceCharacters(in: NSRange(location: 0, length: 0), with: "Prefix\n")
+            let afterPrefix = preview.copyButtonPlacements(forcingLayout: true)
+            #expect(afterPrefix.map(\.id) == [firstID, secondID])
+
+            let target = (backing.string as NSString).range(of: "let a = 1")
+            backing.replaceCharacters(in: target, with: "let a = 99")
+            let afterInsideEdit = preview.copyButtonPlacements(forcingLayout: true)
+            #expect(afterInsideEdit.map(\.id) == [firstID, secondID])
+            #expect(preview.codeBody(forBlockID: firstID) == "let a = 99")
+        }
+    }
+
+    @Test("The code copy button is 8 pt from both the top and the trailing edge of the card and centered on the first fence row")
+    func codeCopyButtonAlignsWithOpeningRow() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        for scale in [0.8, 1.0, 1.6] {
+            var settings = original
+            settings.sizeScale = scale
+            AppearanceModel.shared.settings = settings
+            // Long fence metadata wraps, so the circle must stay on the first row rather than the middle of the card.
+            let info = String(repeating: " extra", count: 15)
+            let (storage, preview) = fixture("Before\n```swift\(info)\nlet value = 1\n```")
+            defer { withExtendedLifetime((storage, preview)) {} }
+            let manager = try #require(storage.textLayoutManagers.first)
+            let placement = try #require(preview.copyButtonPlacements(forcingLayout: true).first)
+            var opening: CodeBlockFragment?
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: []) { fragment in
+                if let code = fragment as? CodeBlockFragment {
+                    opening = code
+                    return false
+                }
+                return true
+            }
+            let fragment = try #require(opening)
+            let line = try #require(fragment.textLineFragments.first)
+            let rowCenter = fragment.layoutFragmentFrame.minY + line.typographicBounds.midY
+            let cardTop = fragment.layoutFragmentFrame.minY + fragment.cardBounds.minY
+            let cardRight = fragment.layoutFragmentFrame.minX + fragment.cardBounds.maxX
+            #expect(abs(placement.frame.minY - cardTop - 8) < 0.5, "Text size \(scale): top gap")
+            #expect(abs(cardRight - placement.frame.maxX - 8) < 0.5, "Text size \(scale): trailing gap")
+            #expect(abs(placement.frame.midY - rowCenter) < 0.5, "Text size \(scale): centered on the row")
+        }
+    }
+
+    @Test("A code block keeps its copy button identity when typing extends its closing fence")
+    func codeBlockKeepsIdentityWhenTypingAtTheEndOfItsClosingFence() throws {
+        let (content, preview) = fixture("```\nx\n```")
+        defer { withExtendedLifetime(preview) {} }
+        let backing = try #require(content.textStorage)
+        let id = try #require(preview.copyButtonPlacements(forcingLayout: true).first?.id)
+        backing.replaceCharacters(in: NSRange(location: backing.length, length: 0), with: "`")
+        #expect(preview.copyButtonPlacements(forcingLayout: true).map(\.id) == [id])
+    }
+
+    @Test("An inline code pill that wraps onto a second line ends at the last visible character, not the trailing space")
+    func wrappedInlineCodePillEndsAtTheLastVisibleCharacter() throws {
+        let words = Array(repeating: "alpha", count: 40).joined(separator: " ")
+        let (storage, preview) = fixture("`\(words)`")
+        defer { withExtendedLifetime(preview) {} }
+        let manager = try #require(storage.textLayoutManagers.first)
+        manager.ensureLayout(for: storage.documentRange)
+        let fragment = try #require(manager.textLayoutFragment(for: storage.documentRange.location))
+        let lines = fragment.textLineFragments
+        let pills = InlineCodeFragment.pillBounds(in: fragment)
+        try #require(lines.count > 1)
+        #expect(pills.count == lines.count)
+        let text = try #require((fragment.textElement as? NSTextParagraph)?.attributedString.string as NSString?)
+        let first = lines[0]
+        let lineRange = first.characterRange
+        var lastVisible = NSMaxRange(lineRange)
+        while lastVisible > lineRange.location,
+              text.substring(with: NSRange(location: lastVisible - 1, length: 1)).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lastVisible -= 1
+        }
+        let expectedRight = first.typographicBounds.minX + first.locationForCharacter(at: lastVisible).x
+        let pillRight = try #require(pills.first).maxX - InlineCodeFragment.horizontalPadding
+        #expect(abs(pillRight - expectedRight) < 0.5)
+    }
+
+    @Test("The code copy button grows in proportion to the text size setting")
+    func codeCopyButtonScalesWithTextSize() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        func buttonFrame(scale: Double) throws -> CGRect {
+            var settings = original
+            settings.sizeScale = scale
+            AppearanceModel.shared.settings = settings
+            let (storage, preview) = fixture("```swift\nlet value = 1\n```")
+            defer { withExtendedLifetime((storage, preview)) {} }
+            return try #require(preview.copyButtonPlacements(forcingLayout: true).first).frame
+        }
+        let small = try buttonFrame(scale: 1.0)
+        let large = try buttonFrame(scale: 1.6)
+        #expect(small.width == small.height)
+        #expect(large.width == large.height)
+        #expect(abs(large.width / small.width - 1.6) < 0.1)
+    }
+
+    @Test("The code copy button's touch area is at least 44 pt on touch platforms and the circle itself elsewhere")
+    func codeCopyButtonTouchAreaMeetsThePlatformMinimum() {
+        for scale in [0.8, 1.0, 1.6] {
+            let original = AppearanceModel.shared.settings
+            defer { AppearanceModel.shared.settings = original }
+            var settings = original
+            settings.sizeScale = scale
+            AppearanceModel.shared.settings = settings
+            let circle = EditorTheme.copyButtonSide
+            let touch = EditorTheme.copyButtonHitSide(circle: circle)
+            #if os(iOS)
+            #expect(touch >= 44, "Text size \(scale)")
+            #expect(touch >= circle + 2 * LivePreviewController.copyButtonInset, "Text size \(scale)")
+            #else
+            #expect(touch == circle, "Text size \(scale)")
+            #endif
+        }
+    }
+
+    @Test("Text on the opening fence row stops before the copy button at every text size")
+    func openingFenceTextStaysClearOfTheCopyButton() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        for scale in [0.8, 1.0, 1.6] {
+            var settings = original
+            settings.sizeScale = scale
+            AppearanceModel.shared.settings = settings
+            let info = String(repeating: " extra", count: 15)
+            let (storage, preview) = fixture("```swift\(info)\nlet value = 1\n```")
+            defer { withExtendedLifetime((storage, preview)) {} }
+            let manager = try #require(storage.textLayoutManagers.first)
+            let placement = try #require(preview.copyButtonPlacements(forcingLayout: true).first)
+            var opening: CodeBlockFragment?
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: []) { fragment in
+                opening = fragment as? CodeBlockFragment
+                return false
+            }
+            let fragment = try #require(opening)
+            let touchSide = EditorTheme.copyButtonHitSide(circle: placement.frame.width)
+            let touchLeft = placement.frame.midX - touchSide / 2
+            for line in fragment.textLineFragments {
+                let textRight = fragment.layoutFragmentFrame.minX + line.typographicBounds.maxX
+                #expect(textRight <= touchLeft, "Text size \(scale) leaves no room for the button's touch area")
+            }
+        }
+    }
+
+    @Test("Copying an unclosed code block preserves its final newline")
+    func copyingUnclosedCodePreservesFinalNewline() throws {
+        let (storage, preview) = fixture("```swift\nlet x = 1\n")
+        defer { withExtendedLifetime((storage, preview)) {} }
+        let placement = try #require(preview.copyButtonPlacements(forcingLayout: true).first)
+        #expect(preview.codeBody(forBlockID: placement.id) == "let x = 1\n")
+    }
+
+    @Test("NoteEditor attaches copy buttons only to fenced code blocks, copies body, disables empty blocks, and hides in source mode")
+    func noteEditorCodeCopyButtonBehavior() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let library = Library(context: store.mainContext)
+        let body = """
+        # Notes
+
+        ```swift
+        let x = 1
+        print(x)
+        ```
+
+        | Col A | Col B |
+        | 1 | 2 |
+
+        ```python
+        ```
+        """
+        let note = library.createNote(body: body)
+        try store.mainContext.save()
+
+        struct Harness: View {
+            let note: Note
+            let rendersMarkdown: Bool
+            var body: some View {
+                EditorViewport {
+                    NoteEditor(note: note, rendersMarkdown: rendersMarkdown)
+                }
+            }
+        }
+
+        #if canImport(UIKit)
+        func findViews<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
+            ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { findViews(type, in: $0) }
+        }
+        func copyButtonHosts(in textView: UITextView) -> [UIHostingController<CodeCopyButton>] {
+            var responder: UIResponder? = textView
+            while let current = responder, !(current is UIViewController) {
+                responder = current.next
+            }
+            guard let owner = responder as? UIViewController else { return [] }
+            return owner.children
+                .compactMap { $0 as? UIHostingController<CodeCopyButton> }
+                .filter { $0.view.isDescendant(of: textView) && !$0.view.isHidden }
+                .sorted { $0.view.frame.minY < $1.view.frame.minY }
+        }
+
+        let host = UIHostingController(rootView: Harness(note: note, rendersMarkdown: true).modelContainer(store))
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        func settle() async throws {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(250))
+            window.layoutIfNeeded()
+        }
+        func waitForCopyButtonHosts(count: Int, in textView: UITextView) async throws -> [UIHostingController<CodeCopyButton>] {
+            var found = copyButtonHosts(in: textView)
+            for _ in 0..<15 where found.count != count {
+                try await Task.sleep(for: .milliseconds(100))
+                window.layoutIfNeeded()
+                found = copyButtonHosts(in: textView)
+            }
+            return found
+        }
+        try await settle()
+
+        let textView = try #require(findViews(UITextView.self, in: host.view).first)
+        let buttons = try await waitForCopyButtonHosts(count: 2, in: textView)
+        try #require(buttons.count == 2)
+        let nonEmptyHost = buttons[0]
+        let emptyHost = buttons[1]
+        #expect(nonEmptyHost.rootView.isEnabled)
+        #expect(!emptyHost.rootView.isEnabled)
+
+        let previousPasteboard = UIPasteboard.general.string
+        defer {
+            if let previousPasteboard { UIPasteboard.general.string = previousPasteboard }
+        }
+        nonEmptyHost.rootView.onCopy()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(UIPasteboard.general.string == "let x = 1\nprint(x)")
+        #expect(nonEmptyHost.rootView.isCopied)
+
+        // Read-only (Recently Deleted) keeps the copy button enabled.
+        note.deletedAt = Date()
+        host.rootView = Harness(note: note, rendersMarkdown: true).modelContainer(store)
+        try await settle()
+        #expect(try await waitForCopyButtonHosts(count: 2, in: textView).first?.rootView.isEnabled == true)
+        note.deletedAt = nil
+
+        // Source mode removes all copy buttons; returning restores them.
+        host.rootView = Harness(note: note, rendersMarkdown: false).modelContainer(store)
+        try await settle()
+        #expect(try await waitForCopyButtonHosts(count: 0, in: textView).isEmpty)
+
+        host.rootView = Harness(note: note, rendersMarkdown: true).modelContainer(store)
+        try await settle()
+        #expect(try await waitForCopyButtonHosts(count: 2, in: textView).count == 2)
+        #else
+        func findViews<T: NSView>(_ type: T.Type, in view: NSView) -> [T] {
+            ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { findViews(type, in: $0) }
+        }
+        func copyButtonHosts(in textView: NSTextView) -> [NSHostingView<CodeCopyButton>] {
+            findViews(NSHostingView<CodeCopyButton>.self, in: textView)
+                .filter { !$0.isHidden }
+                .sorted { $0.frame.minY < $1.frame.minY }
+        }
+
+        let host = NSHostingView(rootView: Harness(note: note, rendersMarkdown: true).modelContainer(store).frame(width: 520, height: 600))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        func settle() async throws {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(350))
+            window.layoutIfNeeded()
+        }
+        try await settle()
+
+        let textView = try #require(findViews(NSTextView.self, in: host).first)
+        let buttons = copyButtonHosts(in: textView)
+        #expect(buttons.count == 2)
+        let nonEmptyHost = buttons[0]
+        let emptyHost = buttons[1]
+        #expect(nonEmptyHost.rootView.isEnabled)
+        #expect(!emptyHost.rootView.isEnabled)
+
+        let pasteboard = NSPasteboard.general
+        let previousPasteboard = pasteboard.string(forType: .string)
+        defer {
+            if let previousPasteboard {
+                pasteboard.clearContents()
+                pasteboard.setString(previousPasteboard, forType: .string)
+            }
+        }
+        nonEmptyHost.rootView.onCopy()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(pasteboard.string(forType: .string) == "let x = 1\nprint(x)")
+        #expect(nonEmptyHost.rootView.isCopied)
+
+        note.deletedAt = Date()
+        host.rootView = Harness(note: note, rendersMarkdown: true).modelContainer(store).frame(width: 520, height: 600)
+        try await settle()
+        #expect(copyButtonHosts(in: textView).first?.rootView.isEnabled == true)
+        note.deletedAt = nil
+
+        host.rootView = Harness(note: note, rendersMarkdown: false).modelContainer(store).frame(width: 520, height: 600)
+        try await settle()
+        #expect(copyButtonHosts(in: textView).isEmpty)
+
+        host.rootView = Harness(note: note, rendersMarkdown: true).modelContainer(store).frame(width: 520, height: 600)
+        try await settle()
+        #expect(copyButtonHosts(in: textView).count == 2)
+        #endif
+    }
 }
 
 #if os(macOS)
@@ -1098,6 +2224,17 @@ struct TablePlacementTests {
         let content = try #require(window.contentView)
         let textView = try #require(find(NSTextView.self, in: content).first)
         return (window, textView, note, store)
+    }
+
+    /// Checks `condition` every 20 ms until it holds or the timeout passes, so a slow machine makes a test take longer
+    /// instead of fail. Returns whether the condition held; the caller asserts on the real state afterwards.
+    private func waitUntil(timeout: Duration = .seconds(5), _ condition: () throws -> Bool) async throws -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if try condition() { return true }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        return try condition()
     }
 
     private func tableHost(in textView: NSTextView) -> NSView? {
@@ -1255,7 +2392,12 @@ struct TablePlacementTests {
 
         // Scrolled into view, the table is shown and exactly on its room.
         textView.scrollToEndOfDocument(nil)
-        try await Task.sleep(for: .milliseconds(600))
+        // Layout after a scroll finishes when it finishes, so wait for the table to land instead of guessing how long.
+        _ = try await waitUntil {
+            guard let host = tableHost(in: textView), !host.isHidden,
+                  let room = try placement(of: textView, tableStart: start)?.reserved else { return false }
+            return abs(host.frame.minY - room) < 0.5
+        }
         let shown = try #require(tableHost(in: textView))
         let viewY = shown.frame.minY
         let roomY = try #require(try placement(of: textView, tableStart: start)).reserved
@@ -1531,6 +2673,134 @@ struct DesktopBehaviorTests {
         #expect(afterFolderSwitch.count == 2)
         #expect(afterFolderSwitch.allSatisfy { $0.deletedAt == nil })
         _ = personal
+    }
+
+    @Test("Dragging a file URL or image onto macOS NoteEditor attaches it even when isRichText is false")
+    func draggingFileAndImageIntoMacEditorAttachesEvenWhenPlainText() async throws {
+        @MainActor
+        final class TestDraggingInfo: NSObject, NSDraggingInfo {
+            let draggingPasteboard: NSPasteboard
+            let draggingDestinationWindow: NSWindow?
+            let draggingLocation: NSPoint
+
+            init(pasteboard: NSPasteboard, window: NSWindow, location: NSPoint) {
+                self.draggingPasteboard = pasteboard
+                self.draggingDestinationWindow = window
+                self.draggingLocation = location
+            }
+
+            var draggingSourceOperationMask: NSDragOperation { .copy }
+            var draggedImage: NSImage? { nil }
+            var draggedImageLocation: NSPoint { .zero }
+            var draggingSource: Any? { nil }
+            var draggingSequenceNumber: Int { 1 }
+            func slideDraggedImage(to screenPoint: NSPoint) {}
+            override func namesOfPromisedFilesDropped(atDestination dropDestination: URL) -> [String]? { nil }
+            var animatesToDestination: Bool {
+                get { false }
+                set {}
+            }
+            var numberOfValidItemsForDrop: Int {
+                get { 1 }
+                set {}
+            }
+            var draggingFormation: NSDraggingFormation {
+                get { .default }
+                set {}
+            }
+            var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+            func resetSpringLoading() {}
+            func enumerateDraggingItems(
+                options enumOpts: NSDraggingItemEnumerationOptions,
+                for view: NSView?,
+                classes classArray: [AnyClass],
+                searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+            ) {}
+        }
+
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let note = Library(context: store.mainContext).createNote(body: "Start\n")
+        try store.mainContext.save()
+
+        struct Harness: View {
+            let note: Note
+            @State private var commands = EditorCommands()
+            var body: some View {
+                EditorViewport {
+                    NoteEditor(note: note, commands: commands)
+                }
+                .attachmentPickers(for: note, commands: commands)
+                .frame(width: 520, height: 420)
+            }
+        }
+
+        let host = NSHostingView(rootView: Harness(note: note).modelContainer(store))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        for _ in 0..<8 {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+        }
+
+        let textView = try #require(find(MarkdownNSTextView.self, in: host).first)
+        #expect(textView.isRichText == false)
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemarksDrag-\(UUID().uuidString).txt")
+        try Data("dropped payload".utf8).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let fileBoard = NSPasteboard.withUniqueName()
+        defer { fileBoard.releaseGlobally() }
+        fileBoard.writeObjects([tempFile as NSURL])
+
+        let dropPoint = textView.convert(NSPoint(x: 40, y: 20), to: nil)
+        let fileDrag = TestDraggingInfo(pasteboard: fileBoard, window: window, location: dropPoint)
+        #expect(textView.draggingEntered(fileDrag) == .copy)
+        #expect(textView.prepareForDragOperation(fileDrag) == true)
+        #expect(textView.performDragOperation(fileDrag) == true)
+
+        for _ in 0..<25 where (note.attachments ?? []).isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let fileAttachment = try #require(note.attachments?.first { $0.fileName == tempFile.lastPathComponent })
+        let expectedFileMarkdown = AttachmentStore.markdown(for: fileAttachment)
+        #expect(textView.string.contains(expectedFileMarkdown))
+        #expect(note.body.contains(expectedFileMarkdown))
+
+        // Also verify dragging raw PNG data without a file URL works when isRichText is false.
+        let context = try #require(CGContext(
+            data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        let imageData = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(imageData, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try #require(context.makeImage()), nil)
+        CGImageDestinationFinalize(dest)
+
+        let imageBoard = NSPasteboard.withUniqueName()
+        defer { imageBoard.releaseGlobally() }
+        imageBoard.declareTypes([.png], owner: nil)
+        imageBoard.setData(imageData as Data, forType: .png)
+
+        let imageDrag = TestDraggingInfo(pasteboard: imageBoard, window: window, location: dropPoint)
+        #expect(textView.draggingEntered(imageDrag) == .copy)
+        #expect(textView.prepareForDragOperation(imageDrag) == true)
+        #expect(textView.performDragOperation(imageDrag) == true)
+
+        for _ in 0..<25 where (note.attachments ?? []).count < 2 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let imageAttachment = try #require(note.attachments?.first { $0.id != fileAttachment.id })
+        let expectedImageMarkdown = AttachmentStore.markdown(for: imageAttachment)
+        #expect(textView.string.contains(expectedImageMarkdown))
+        #expect(note.body.contains(expectedImageMarkdown))
     }
 }
 #endif

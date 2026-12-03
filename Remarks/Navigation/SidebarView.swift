@@ -48,8 +48,10 @@ struct SidebarView: View {
     private var deletedNotes: [Note]
     @State private var prompt: NamePrompt?
     @State private var promptText = ""
+    #if os(macOS)
     @State private var folderToDelete: FolderDeletionTarget?
     @State private var tagToDelete: TagDeletionTarget?
+    #endif
     @State private var counts = ScopeCounts()
     @State private var errorMessage: String?
     @SceneStorage("sidebar.showsFolders") private var showsFoldersSection = true
@@ -123,7 +125,7 @@ struct SidebarView: View {
                         TagRow(
                             tag: tag,
                             onRename: { askRename(tag) },
-                            onDelete: { confirmDelete(tag) },
+                            onDelete: deleteTag(withID:),
                             onDropNotes: { references in
                                 _ = tagNotes(references, with: tag)
                             }
@@ -162,29 +164,10 @@ struct SidebarView: View {
                 break
             }
         }
+        // Fallback sheets for keyboard Delete when the selected row is collapsed or offscreen; pointer actions anchor on the row.
+        .folderDeleteConfirmation(target: $folderToDelete, onDelete: deleteFolder(withID:))
+        .tagDeleteConfirmation(target: $tagToDelete, onDelete: deleteTag(withID:))
         #endif
-        .confirmationDialog(
-            folderToDelete.map { Text("Delete “\($0.name)”?") } ?? Text("Delete this folder?"),
-            item: $folderToDelete,
-            titleVisibility: .visible
-        ) { target in
-            Button("Delete", role: .destructive) { deleteFolder(withID: target.id) }
-        } message: { target in
-            if target.hasSubfolders {
-                Text("The folder, its subfolders, and the notes inside move to Recently Deleted.")
-            } else {
-                Text("The folder and the notes in it move to Recently Deleted.")
-            }
-        }
-        .confirmationDialog(
-            tagToDelete.map { Text("Delete “\($0.name)”?") } ?? Text("Delete this tag?"),
-            item: $tagToDelete,
-            titleVisibility: .visible
-        ) { target in
-            Button("Delete", role: .destructive) { deleteTag(withID: target.id) }
-        } message: { _ in
-            Text("This tag will be removed from all notes. Your notes won’t be deleted.")
-        }
         .navigationTitle("Notes")
         #if os(iOS)
         .sheet(isPresented: $showsSettings) {
@@ -285,7 +268,7 @@ struct SidebarView: View {
             onMoveToParent: { parent in
                 moveFolders([folder.id], to: parent, before: nil)
             },
-            onDelete: { confirmDelete(folder) },
+            onDelete: deleteFolder(withID:),
             onDropNotes: { references in
                 _ = moveNotes(references, to: folder)
             }
@@ -347,6 +330,7 @@ struct SidebarView: View {
         liveFolders.first { $0.id == id }
     }
 
+    #if os(macOS)
     private func confirmDelete(_ folder: Folder) {
         guard !folder.isDeleted, folder.modelContext != nil else { return }
         folderToDelete = FolderDeletionTarget(
@@ -360,6 +344,7 @@ struct SidebarView: View {
         guard !tag.isDeleted, tag.modelContext != nil else { return }
         tagToDelete = TagDeletionTarget(id: tag.id, name: tag.name)
     }
+    #endif
 
     private func deleteFolder(withID id: UUID) {
         guard let folder = folder(withID: id) else { return }
@@ -542,8 +527,10 @@ private struct FolderRow: View {
     let onNewSubfolder: () -> Void
     let onRename: () -> Void
     let onMoveToParent: (Folder?) -> Void
-    let onDelete: () -> Void
+    let onDelete: (UUID) -> Void
     let onDropNotes: ([NoteReference]) -> Void
+
+    @State private var folderToDelete: FolderDeletionTarget?
 
     var body: some View {
         if !folder.isDeleted, folder.modelContext != nil {
@@ -556,7 +543,10 @@ private struct FolderRow: View {
             .contentShape(.rect)
             .badge(folder.activeNoteCount)
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button("Delete", systemImage: "trash", role: .destructive, action: onDelete)
+                // Not `.destructive`: that makes the list remove the row at once, but the folder only goes after the
+                // confirmation. The row would shrink and come back, and the rows below would move with it.
+                Button("Delete", systemImage: "trash", action: confirmDelete)
+                    .tint(.red)
                     .labelStyle(.iconOnly)
                 Button("Rename", systemImage: "pencil", action: onRename)
                     .labelStyle(.iconOnly)
@@ -568,14 +558,25 @@ private struct FolderRow: View {
                     onNewSubfolder: onNewSubfolder,
                     onRename: onRename,
                     onMoveToParent: onMoveToParent,
-                    onDelete: onDelete
+                    onDelete: confirmDelete
                 )
             }
             .dropDestination(for: NoteReference.self) { references, _ in
                 onDropNotes(references)
             }
+            // On the row, not the list: the system anchors the popover to the view it is attached to.
+            .folderDeleteConfirmation(target: $folderToDelete, onDelete: onDelete)
             .tag(folder.sidebarScope)
         }
+    }
+
+    private func confirmDelete() {
+        guard !folder.isDeleted, folder.modelContext != nil else { return }
+        folderToDelete = FolderDeletionTarget(
+            id: folder.id,
+            name: folder.displayName,
+            hasSubfolders: folder.hasActiveSubfolders
+        )
     }
 }
 
@@ -621,8 +622,10 @@ private struct FolderMenu: View {
 private struct TagRow: View {
     let tag: Tag
     let onRename: () -> Void
-    let onDelete: () -> Void
+    let onDelete: (UUID) -> Void
     let onDropNotes: ([NoteReference]) -> Void
+
+    @State private var tagToDelete: TagDeletionTarget?
 
     var body: some View {
         if !tag.isDeleted, tag.modelContext != nil {
@@ -635,18 +638,64 @@ private struct TagRow: View {
             .contentShape(.rect)
             .badge(tag.activeNoteCount)
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button("Delete", systemImage: "trash", role: .destructive, action: onDelete)
+                // Not `.destructive`: that makes the list remove the row at once, but the tag only goes after the
+                // confirmation. The row would shrink and come back, and the rows below would move with it.
+                Button("Delete", systemImage: "trash", action: confirmDelete)
+                    .tint(.red)
                     .labelStyle(.iconOnly)
                 Button("Rename", systemImage: "pencil", action: onRename)
                     .labelStyle(.iconOnly)
             }
             .contextMenu {
-                TagMenu(onRename: onRename, onDelete: onDelete)
+                TagMenu(onRename: onRename, onDelete: confirmDelete)
             }
             .dropDestination(for: NoteReference.self) { references, _ in
                 onDropNotes(references)
             }
+            // On the row, not the list: the system anchors the popover to the view it is attached to.
+            .tagDeleteConfirmation(target: $tagToDelete, onDelete: onDelete)
             .tag(NoteScope.tag(tag.id))
+        }
+    }
+
+    private func confirmDelete() {
+        guard !tag.isDeleted, tag.modelContext != nil else { return }
+        tagToDelete = TagDeletionTarget(id: tag.id, name: tag.name)
+    }
+}
+
+private extension View {
+    func folderDeleteConfirmation(
+        target: Binding<FolderDeletionTarget?>,
+        onDelete: @escaping (UUID) -> Void
+    ) -> some View {
+        confirmationDialog(
+            target.wrappedValue.map { Text("Delete “\($0.name)”?") } ?? Text("Delete this folder?"),
+            item: target,
+            titleVisibility: .visible
+        ) { item in
+            Button("Delete", role: .destructive) { onDelete(item.id) }
+        } message: { item in
+            if item.hasSubfolders {
+                Text("The folder, its subfolders, and the notes inside move to Recently Deleted.")
+            } else {
+                Text("The folder and the notes in it move to Recently Deleted.")
+            }
+        }
+    }
+
+    func tagDeleteConfirmation(
+        target: Binding<TagDeletionTarget?>,
+        onDelete: @escaping (UUID) -> Void
+    ) -> some View {
+        confirmationDialog(
+            target.wrappedValue.map { Text("Delete “\($0.name)”?") } ?? Text("Delete this tag?"),
+            item: target,
+            titleVisibility: .visible
+        ) { item in
+            Button("Delete", role: .destructive) { onDelete(item.id) }
+        } message: { _ in
+            Text("This tag will be removed from all notes. Your notes won’t be deleted.")
         }
     }
 }

@@ -87,6 +87,9 @@ struct NoteRow: View {
                         } icon: {
                             Image(systemName: "folder")
                         }
+                        // `List` injects a reserved icon column width with no public way to reset it to `nil`,
+                        // so a custom `LabelStyle` keeps the icon flush against the folder name while preserving `Label` semantics.
+                        .labelStyle(CompactLabelStyle())
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(wrapsText ? 2 : 1)
@@ -101,6 +104,8 @@ struct NoteRow: View {
                         .id(imageID)
                 }
             }
+            // Room above and below, so the text does not sit against the dividers.
+            .padding(.vertical, 4)
             .accessibilityElement(children: .combine)
             .onAppear {
                 if let liveSnapshot { deletedFallback = liveSnapshot }
@@ -175,6 +180,15 @@ struct NoteRow: View {
         case .yesterday: String(localized: "Yesterday")
         case .weekday: date.formatted(.dateTime.weekday(.wide))
         case .date: date.formatted(date: .numeric, time: .omitted)
+        }
+    }
+}
+
+private struct CompactLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            configuration.icon
+            configuration.title
         }
     }
 }

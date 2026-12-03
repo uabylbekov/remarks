@@ -96,17 +96,35 @@ struct AppearanceTests {
         #expect(theme.text.dark.contrast(with: theme.background.dark) >= 4.5)
     }
 
-    @Test("Contrasting foreground picks black on bright backgrounds and white on dark backgrounds")
+    @Test("Contrasting foreground picks white in light mode, black in dark mode, and overrides when contrast requires it")
     func contrastingForegroundPicksHighContrastInk() {
         let yellow = RGB(hex: 0xFFD60A)
+        let amber = RGB(hex: 0xFF9F0A)
+        let lightBlue = RGB(hex: 0x0088FF)
+        let classicBlue = RGB(hex: 0x007AFF)
+        let darkBlue = RGB(hex: 0x0091FF)
         let navy = RGB(hex: 0x0A3069)
         let black = RGB(hex: 0x000000)
         let white = RGB(hex: 0xFFFFFF)
 
         #expect(yellow.contrastingForeground == black)
         #expect(yellow.contrast(with: yellow.contrastingForeground) >= 4.5)
-        #expect(navy.contrastingForeground == white)
-        #expect(navy.contrast(with: navy.contrastingForeground) >= 4.5)
+        #expect(amber.contrastingForeground == black)
+        #expect(amber.contrast(with: amber.contrastingForeground) >= 4.5)
+
+        for accent in [lightBlue, classicBlue, darkBlue, navy] {
+            #expect(accent.contrastingForeground == white)
+            #expect(accent.contrast(with: accent.contrastingForeground) >= 3.0)
+        }
+
+        // In dark mode, standard and bright accents use black ink, while very dark accents fall back to white.
+        for accent in [darkBlue, classicBlue, yellow, amber] {
+            let fg = accent.contrastingForeground(preferringDark: true)
+            #expect(fg == black)
+            #expect(accent.contrast(with: fg) >= 3.0)
+        }
+        #expect(navy.contrastingForeground(preferringDark: true) == white)
+        #expect(navy.contrast(with: navy.contrastingForeground(preferringDark: true)) >= 4.5)
     }
 }
 
