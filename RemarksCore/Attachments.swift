@@ -8,6 +8,8 @@ import UniformTypeIdentifiers
 public enum AttachmentLimits {
     /// One file, after images have been downscaled.
     public static let maxFileBytes = 25 * 1024 * 1024
+    /// A file that is read to be added: larger than a stored one, because an image shrinks when it is added.
+    public static let maxSourceBytes = maxFileBytes * 2
     public static let maxPerNote = 20
     /// The longest side of a stored image, in pixels.
     public static let maxImagePixels = 2048
@@ -336,6 +338,22 @@ public struct AttachmentStore {
             tracker.saveDates(tracked)
         }
         return (purged, marked)
+    }
+}
+
+extension Note {
+    /// Changes when attachments are added, removed, renamed, or their data arrives, so the editor knows to redraw.
+    /// Zero for a note that is no longer in a store.
+    public var attachmentDigest: Int {
+        guard !isDeleted, modelContext != nil else { return 0 }
+        var hasher = Hasher()
+        for attachment in (attachments ?? []).sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
+            hasher.combine(attachment.id)
+            hasher.combine(attachment.data != nil)
+            hasher.combine(attachment.byteCount)
+            hasher.combine(attachment.fileName)
+        }
+        return hasher.finalize()
     }
 }
 

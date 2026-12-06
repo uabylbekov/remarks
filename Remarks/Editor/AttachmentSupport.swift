@@ -209,18 +209,7 @@ final class AttachmentCatalog {
     }
 
     /// Changes when attachments are added, removed, or their data arrives, so the editor knows to redraw.
-    var signature: Int {
-        let current = note()
-        guard !current.isDeleted, current.modelContext != nil else { return 0 }
-        var hasher = Hasher()
-        for attachment in (current.attachments ?? []).sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
-            hasher.combine(attachment.id)
-            hasher.combine(attachment.data != nil)
-            hasher.combine(attachment.byteCount)
-            hasher.combine(attachment.fileName)
-        }
-        return hasher.finalize()
-    }
+    var signature: Int { note().attachmentDigest }
 
     nonisolated static func decode(_ data: Data, maxPixels: Int) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }

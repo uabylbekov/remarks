@@ -235,7 +235,7 @@ struct AttachmentPickers: ViewModifier {
                 return
             }
             // Check the size before reading, so a huge file is refused without loading it into memory.
-            if let size = values?.fileSize, size > AttachmentLimits.maxFileBytes * 2 {
+            if let size = values?.fileSize, size > AttachmentLimits.maxSourceBytes {
                 result = .failure(.tooLarge)
                 return
             }
@@ -280,6 +280,8 @@ extension View {
 
 #if os(iOS)
 /// The system camera, as a full screen sheet.
+/// UIKit bridge kept on purpose: SwiftUI has no view that captures a photo (`PhotosPicker` only picks, and Apple's AVCam
+/// sample also hosts its capture preview in a `UIViewRepresentable`), and `UIImagePickerController` is the system camera UI.
 private struct CameraPicker: UIViewControllerRepresentable {
     let onPhoto: (Data) -> Void
     @Environment(\.dismiss) private var dismiss

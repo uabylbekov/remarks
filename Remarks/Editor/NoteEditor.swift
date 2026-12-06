@@ -46,7 +46,7 @@ struct NoteEditor: View {
         let isLive = !note.isDeleted && note.modelContext != nil
         let noteBody = isLive ? note.body : ""
         let isEditable = isLive && note.deletedAt == nil
-        let attachmentDigest = Self.attachmentDigest(for: note)
+        let attachmentDigest = note.attachmentDigest
         NoteTextView(
             note: note,
             noteBody: noteBody,
@@ -59,18 +59,6 @@ struct NoteEditor: View {
             commands: commands,
             onOpenAttachment: onOpenAttachment
         )
-    }
-
-    private static func attachmentDigest(for note: Note) -> Int {
-        guard !note.isDeleted, note.modelContext != nil else { return 0 }
-        var hasher = Hasher()
-        for attachment in (note.attachments ?? []).sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
-            hasher.combine(attachment.id)
-            hasher.combine(attachment.data != nil)
-            hasher.combine(attachment.byteCount)
-            hasher.combine(attachment.fileName)
-        }
-        return hasher.finalize()
     }
 }
 
@@ -613,7 +601,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
                         continuation.resume(returning: .failure(.unreadable))
                         return
                     }
-                    if let size = values?.fileSize, size > AttachmentLimits.maxFileBytes * 2 {
+                    if let size = values?.fileSize, size > AttachmentLimits.maxSourceBytes {
                         continuation.resume(returning: .failure(.tooLarge))
                         return
                     }
@@ -638,7 +626,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
                         continuation.resume(returning: .failure(.unreadable))
                         return
                     }
-                    if data.count > AttachmentLimits.maxFileBytes * 2 {
+                    if data.count > AttachmentLimits.maxSourceBytes {
                         continuation.resume(returning: .failure(.tooLarge))
                         return
                     }
@@ -1224,7 +1212,7 @@ private struct NoteTextView: NSViewRepresentable {
                         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentTypeKey])
                         if values?.isDirectory == true {
                             outcome = .failure(.unreadable)
-                        } else if let size = values?.fileSize, size > AttachmentLimits.maxFileBytes * 2 {
+                        } else if let size = values?.fileSize, size > AttachmentLimits.maxSourceBytes {
                             outcome = .failure(.tooLarge)
                         } else if let data = try? Data(contentsOf: url) {
                             let type = values?.contentType ?? UTType(filenameExtension: url.pathExtension) ?? .data
