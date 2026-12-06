@@ -3,6 +3,14 @@ import Testing
 
 /// Spec 06: an outside change must never be lost when the note is open in the editor.
 struct EditorSyncTests {
+    @Test("Respelling a letter is typing: the user's text is kept when an outside change arrives")
+    func respellingALetterCountsAsTyping() {
+        let before = "caf\u{00E9}"
+        let afterRespelling = "cafe\u{0301}"
+        #expect(EditorSync.decide(editorText: afterRespelling, baseBody: before, incomingBody: "caf\u{00E9} from siri") == .keepTypedTextAndSaveIncoming)
+        #expect(EditorSync.unseenTextBeingOverwritten(editorText: afterRespelling, baseBody: before, storedBody: "caf\u{00E9} from siri"))
+    }
+
     @Test func untouchedEditorFollowsAnOutsideChange() {
         #expect(EditorSync.decide(editorText: "a", baseBody: "a", incomingBody: "a\nb") == .adoptIncoming)
     }

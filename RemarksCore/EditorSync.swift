@@ -21,15 +21,15 @@ public enum EditorSync {
     ///   - incomingBody: the note's stored text now.
     public static func decide(editorText: String, baseBody: String, incomingBody: String) -> Decision {
         // Already the same, or the stored text is still what the editor started from (the user may be typing).
-        if incomingBody == editorText || incomingBody == baseBody { return .keepEditorText }
+        if ExactText.areEqual(incomingBody, editorText) || ExactText.areEqual(incomingBody, baseBody) { return .keepEditorText }
         // The stored text changed. If the user has not typed, take it.
-        if editorText == baseBody { return .adoptIncoming }
+        if ExactText.areEqual(editorText, baseBody) { return .adoptIncoming }
         return .keepTypedTextAndSaveIncoming
     }
 
     /// Whether saving `editorText` would silently replace stored text the editor has never seen.
     /// If so, that text must be kept as a version first.
     public static func unseenTextBeingOverwritten(editorText: String, baseBody: String, storedBody: String) -> Bool {
-        storedBody != baseBody && storedBody != editorText && !storedBody.isEmpty
+        !storedBody.isEmpty && !ExactText.areEqual(storedBody, baseBody) && !ExactText.areEqual(storedBody, editorText)
     }
 }

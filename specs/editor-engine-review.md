@@ -39,3 +39,23 @@ Reviewed and refactored on 2026-11-23. Scope: native editor adapters, EditorSess
 Physical-device IME sessions, software/hardware keyboard transitions, and long-session memory behavior still need hands-on verification; controlled composition and scheduler tests do not substitute for those checks. The three expected failures are not newly fixed by this review.
 
 A new equation or diagram still needs its first asynchronous snapshot; revisiting a cached note can reuse its completed preview immediately. Snapshots remain static, offline, and bounded by input, graph, dimensions, time, and shared cache limits. Unsupported/invalid syntax remains editable source. This refactor does not add unsupported diagram interactions or change the stored Markdown format.
+
+## Follow-up 2026-12-06: cost of a keystroke in a long note
+
+Measured with `EditorTypingBenchmarkTests` (opt-in: `REMARKS_BENCHMARKS=1`, or the file `/tmp/remarks-benchmarks`), typing at the end of a note in a hosted editor on the iPhone 18 Pro simulator, median per keystroke. The cost was proportional to the length of the note.
+
+| Note | Before | After |
+| --- | --- | --- |
+| 2k characters | 10.6 ms | 2.5 ms |
+| 50k characters | 86 ms | 6.4 ms |
+| 200k characters | 281 ms | 17.4 ms |
+| 60 code blocks (24k characters) | 27 ms | 5.0 ms |
+
+Causes found by sampling the test host (`sample`, not Instruments: `xctrace record` fails in this environment) and what changed:
+
+- **Title and snippet.** `NoteText.derive` built the plain text of every line of the note on each keystroke, though only the top of the note decides the title and snippet. It now stops as soon as the snippet is full. Same output, pinned by `NoteTextDerivationTests`.
+- **String comparison.** Comparing the text view's string (bridged from `NSString`) with Swift's `==` normalizes character by character, repeated several times per keystroke by `EditorSession` and `EditorSync`. The editor now reads its text once as a native string (`ExactText.native`) and compares bytes (`ExactText.areEqual`).
+- **Behavior change.** Equality of stored text is now exact, not canonical. Two spellings of one letter (`é` and `e` plus an accent) are different texts, so a change between them is saved, and `EditorSync` keeps the user's text instead of adopting an incoming change over it. `Note.setBody` follows the same rule.
+- **Line endings.** The title, snippet and leading-picture lookup now treat CRLF, a lone CR and the Unicode line separators as line breaks. Before, a CRLF note had its whole text as its title.
+
+Left: `LivePreviewController.rescan` still looks at every code block and table on each edit, and SwiftUI re-renders `NoteEditor` on each model change. Neither was measured to matter yet at these sizes.

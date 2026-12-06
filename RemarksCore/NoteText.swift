@@ -17,14 +17,15 @@ public enum NoteText {
         var snippetParts: [String] = []
         var snippetLength = 0
 
-        for text in plainLines(from: body) {
+        // Runs on every keystroke, and only the top of the note matters, so the walk stops as soon as the snippet is full.
+        forEachPlainLine(in: body) { text in
             if title == nil {
                 title = String(text.prefix(maxTitleLength))
-                continue
+                return true
             }
             snippetParts.append(text)
             snippetLength += text.count + 1
-            if snippetLength >= maxSnippetLength { break }
+            return snippetLength < maxSnippetLength
         }
         return (title ?? "", String(snippetParts.joined(separator: " ").prefix(maxSnippetLength)))
     }
@@ -32,7 +33,7 @@ public enum NoteText {
     /// The picture a note starts with: the first line that has anything on it is an image attachment, not a file or text.
     /// Cheap enough for a list row to ask on every redraw, because it reads only the top of the note.
     public static func leadingImageID(in body: String) -> UUID? {
-        for line in body.split(separator: "\n", maxSplits: 12, omittingEmptySubsequences: true) {
+        for line in body.split(maxSplits: 12, omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
             guard let attachment = AttachmentLine.parse(trimmed), attachment.isImage else { return nil }
@@ -53,10 +54,22 @@ public enum NoteText {
 
     private static func plainLines(from body: String) -> [String] {
         var result: [String] = []
-        var insideFence = false
+        forEachPlainLine(in: body) { result.append($0); return true }
+        return result
+    }
 
-        for rawLine in body.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+    /// Calls `visit` with each readable line of the body, top to bottom, until it returns false. Lines are read one at a
+    /// time, so a caller that stops early never touches the rest of the note.
+    private static func forEachPlainLine(in body: String, _ visit: (String) -> Bool) {
+        var insideFence = false
+        var start = body.startIndex
+
+        while start < body.endIndex {
+            // `isNewline` is true for CRLF (one Character in Swift), a lone CR and the Unicode separators, as the editor reads them.
+            let end = body[start...].firstIndex(where: \.isNewline) ?? body.endIndex
+            let line = String(body[start..<end]).trimmingCharacters(in: .whitespaces)
+            start = end < body.endIndex ? body.index(after: end) : end
+
             if line.hasPrefix("```") || line.hasPrefix("~~~") {
                 insideFence.toggle()
                 continue
@@ -73,9 +86,8 @@ public enum NoteText {
                 text = AttachmentLine.parse(line)?.label ?? strippingInlineMarks(from: strippingMarks(from: line))
             }
             guard !text.isEmpty else { continue }
-            result.append(text)
+            if !visit(text) { return }
         }
-        return result
     }
 
     /// The text of a line without the marks of bold, italic, strikethrough, code and links (a link keeps its label).

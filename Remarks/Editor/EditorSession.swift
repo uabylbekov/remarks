@@ -25,6 +25,10 @@ final class EditorSession {
         var endEditing: () -> Void = {}
         /// Pixels per point of the screen the editor is on, so pictures are cached at the size they are drawn at.
         var displayScale: () -> CGFloat = { 2 }
+
+        /// The text as a native Swift string. The text view hands out a string bridged from `NSString`, which Swift reads one
+        /// character at a time, so everything that compares or scans it per keystroke starts from this copy instead.
+        func nativeText() -> String { ExactText.native(text()) }
     }
 
     /// How long typing must pause before pending edits are persisted.
@@ -172,7 +176,7 @@ final class EditorSession {
             load()
         } else {
             syncEditability()
-            if note.isReadable, !host.isComposing() { followStoredNote(editorText: host.text()) }
+            if note.isReadable, !host.isComposing() { followStoredNote(editorText: host.nativeText()) }
         }
     }
 
@@ -193,7 +197,7 @@ final class EditorSession {
         case .keepEditorText:
             // If both sides converged to the same text (e.g. after undo or external sync), advance baseBody
             // so subsequent undo/edit decisions compare against the current stored snapshot.
-            if note.body == editorText { baseBody = note.body }
+            if ExactText.areEqual(note.body, editorText) { baseBody = note.body }
         case .adoptIncoming:
             load()
         case .keepTypedTextAndSaveIncoming:
@@ -269,7 +273,7 @@ final class EditorSession {
     @discardableResult
     func perform(_ command: MarkdownCommand) -> Bool {
         guard isEditable, commands?.isEditingTableCell != true, let host else { return false }
-        return apply(MarkdownEditing.edit(command, in: host.text(), selection: host.selection()))
+        return apply(MarkdownEditing.edit(command, in: host.nativeText(), selection: host.selection()))
     }
 
     /// Inserts a standalone Markdown block (e.g. an attachment or table), refreshing attachment metadata first.
@@ -278,7 +282,7 @@ final class EditorSession {
         guard isEditable, commands?.isEditingTableCell != true, let host else { return false }
         if host.isComposing() { host.unmarkText() }
         refreshAttachmentsIfChanged()
-        return apply(MarkdownEditing.insertBlock(markdown, in: host.text(), selection: host.selection()))
+        return apply(MarkdownEditing.insertBlock(markdown, in: host.nativeText(), selection: host.selection()))
     }
 
     /// Handles a native selection change with re-entrancy protection while snapping the caret out of hidden marks.
@@ -300,7 +304,7 @@ final class EditorSession {
     @discardableResult
     func apply(_ edit: TextEdit) -> Bool {
         guard isEditable, !isApplyingEdit, let host, !host.isComposing(),
-              let transaction = edit.transaction(in: host.text(), selectionBefore: host.selection()) else { return false }
+              let transaction = edit.transaction(in: host.nativeText(), selectionBefore: host.selection()) else { return false }
         observeUndoManager()
         isApplyingEdit = true
         let applied = host.applyEdit(transaction.edit)
@@ -398,7 +402,7 @@ final class EditorSession {
         if let pending = pendingAppearance {
             applyAppearance(revision: pending.revision, colorScheme: pending.colorScheme)
         }
-        followStoredNote(editorText: host.text())
+        followStoredNote(editorText: host.nativeText())
     }
 
     // MARK: Saving
@@ -406,7 +410,7 @@ final class EditorSession {
     /// Writes the editor's text to the note, but only if the user changed it. Saving unchanged text could
     /// undo an outside change the editor has not shown yet.
     private func saveIfTyped(_ text: String) {
-        guard isEditable, !note.isDeleted, note.modelContext != nil, text != baseBody else { return }
+        guard isEditable, !note.isDeleted, note.modelContext != nil, !ExactText.areEqual(text, baseBody) else { return }
         preserveUnseenIncomingIfNeeded(editorText: text)
         note.setBody(text)
         baseBody = note.body
@@ -424,7 +428,7 @@ final class EditorSession {
         guard let host, !note.isDeleted, note.modelContext != nil, note.isReadable else { return }
         // Don't read uncommitted IME marked text into the model, but still persist any prior committed edits.
         if !host.isComposing() {
-            saveIfTyped(host.text())
+            saveIfTyped(host.nativeText())
         }
         guard hasPendingEdits else { return }
         do {
@@ -438,7 +442,7 @@ final class EditorSession {
 
     func scheduleSave() {
         // The observable note drives list previews immediately; disk writes remain debounced.
-        if let host { saveIfTyped(host.text()) }
+        if let host { saveIfTyped(host.nativeText()) }
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: Self.saveDelay)
