@@ -79,8 +79,13 @@ struct AppearanceSettingsSections: View {
                 presets: CodeFonts.all.map(\.choice),
                 displayName: { CodeFonts.option(for: $0)?.name }
             )
-            Toggle("Ligatures", isOn: $model.settings.codeLigatures)
-            ThemeSwatches(selection: $model.settings.codeThemeID)
+            // Stays in place, dimmed and off when the font has no ligatures; the saved choice comes back with a font that has them.
+            Toggle("Ligatures", isOn: Binding(
+                get: { EditorTheme.showsLigaturesOn(model.settings) },
+                set: { model.settings.codeLigatures = $0 }
+            ))
+                .disabled(!EditorTheme.supportsLigatures(model.settings.codeFont))
+            ThemePicker(selection: $model.settings.codeThemeID)
         } header: {
             Text("Code")
         } footer: {
@@ -338,55 +343,16 @@ private struct SliderRow<ValueLabel: View>: View {
     }
 }
 
-// MARK: - Theme swatches
+// MARK: - Theme picker
 
-/// The code themes as small samples of their own colors, so a theme is chosen by looking at it.
-struct ThemeSwatches: View {
+struct ThemePicker: View {
     @Binding var selection: String
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     var body: some View {
-        Group {
-            if dynamicTypeSize.isAccessibilitySize {
-                stackedSwatches
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    LabeledContent("Theme") {
-                        HStack(spacing: 12) {
-                            swatchButtons
-                        }
-                    }
-                    stackedSwatches
-                }
+        Picker("Theme", selection: $selection) {
+            ForEach(CodeTheme.builtIn) { theme in
+                Text(displayName(for: theme)).tag(theme.id)
             }
-        }
-        .accessibilityRepresentation {
-            Picker("Theme", selection: $selection) {
-                ForEach(CodeTheme.builtIn) { Text(displayName(for: $0)).tag($0.id) }
-            }
-        }
-    }
-
-    private var stackedSwatches: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Theme")
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 12)], alignment: .leading, spacing: 12) {
-                swatchButtons
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var swatchButtons: some View {
-        ForEach(CodeTheme.builtIn) { theme in
-            let isSelected = selection == theme.id
-            Button { selection = theme.id } label: { swatch(theme) }
-                .buttonStyle(.plain)
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(.rect)
-                .accessibilityLabel(displayName(for: theme))
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
         }
     }
 
@@ -395,46 +361,6 @@ struct ThemeSwatches: View {
         case CodeTheme.standard.id: String(localized: "Standard")
         case CodeTheme.synthwave.id: String(localized: "Synthwave", comment: "Name of the Synthwave code color theme. Keep the name unchanged.")
         default: theme.name
-        }
-    }
-
-    /// The same dynamic colors the editor uses, so a swatch follows light and dark like the code block does.
-    private func color(_ themeColor: ThemeColor) -> Color {
-        Color(EditorTheme.color(themeColor))
-    }
-
-    private func swatch(_ theme: CodeTheme) -> some View {
-        let isSelected = selection == theme.id
-        let isIncreasedContrast = colorSchemeContrast == .increased
-        let borderColor: Color = isSelected
-            ? .accentColor
-            : (isIncreasedContrast ? Color.primary.opacity(0.6) : Color.secondary.opacity(0.3))
-        let borderWidth: CGFloat = isSelected
-            ? (isIncreasedContrast ? 3 : 2.5)
-            : (isIncreasedContrast ? 1.5 : 1)
-        return VStack(spacing: 4) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: "Aa")
-                    .font(.system(.footnote, design: .monospaced, weight: .semibold))
-                    .foregroundStyle(color(theme.text))
-                HStack(spacing: 3) {
-                    ForEach([SyntaxScope.keyword, .string, .function, .number], id: \.self) { scope in
-                        Circle()
-                            .fill(theme.style(for: scope).map { color($0.color) } ?? color(theme.text))
-                            .frame(width: 6, height: 6)
-                    }
-                }
-            }
-            .padding(8)
-            .background(color(theme.background), in: .rect(cornerRadius: 8))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(borderColor, lineWidth: borderWidth)
-            }
-            Text(displayName(for: theme))
-                .font(.caption2)
-                .fontWeight(.regular)
-                .foregroundStyle(isSelected ? .primary : .secondary)
         }
     }
 }
