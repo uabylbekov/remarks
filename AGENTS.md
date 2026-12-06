@@ -64,7 +64,14 @@ A task is done only when all of these hold. Say which you verified and which you
 
 ## Code style
 
-- Always prefer idiomatic SwiftUI and Swift: system components, standard modifiers, built-in navigation/toolbars/menus, and framework APIs. Build a custom solution only when the platform offers no workable option, and say why in a short comment.
+### Native SwiftUI first — mandatory
+
+- Outside the Markdown editor, use standard SwiftUI components and the smallest necessary set of native modifiers. Use system components for Liquid Glass.
+- Before adding or retaining a workaround, wrapper, custom layout, appearance override, or UIKit/AppKit bridge in the area being changed, check current Apple documentation and establish why native SwiftUI cannot meet the requirement. Convenience or familiarity is not sufficient justification.
+- If custom code is necessary, explain the platform limitation and ask for approval before implementing it. Document the limitation in a short code comment.
+- Never layer a patch over a workaround when a native API resolves the root cause. Follow the behavior-preservation checks in "Root causes and custom code" when replacing existing code.
+
+### Swift conventions
 
 - Swift, 4-space indentation. PascalCase types, camelCase members.
 - Use `async`/`await`; avoid Combine.

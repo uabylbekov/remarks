@@ -47,7 +47,7 @@ public enum NotesSchema: VersionedSchema {
 
         /// The single entry point for body edits, so derived fields and `modifiedAt` never drift.
         public func setBody(_ newBody: String, now: Date = .now) {
-            guard newBody != body else { return }
+            guard !ExactText.areEqual(newBody, body) else { return }
             applyBody(newBody)
             modifiedAt = now
         }

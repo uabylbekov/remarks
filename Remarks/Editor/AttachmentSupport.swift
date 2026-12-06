@@ -209,18 +209,7 @@ final class AttachmentCatalog {
     }
 
     /// Changes when attachments are added, removed, or their data arrives, so the editor knows to redraw.
-    var signature: Int {
-        let current = note()
-        guard !current.isDeleted, current.modelContext != nil else { return 0 }
-        var hasher = Hasher()
-        for attachment in (current.attachments ?? []).sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
-            hasher.combine(attachment.id)
-            hasher.combine(attachment.data != nil)
-            hasher.combine(attachment.byteCount)
-            hasher.combine(attachment.fileName)
-        }
-        return hasher.finalize()
-    }
+    var signature: Int { note().attachmentDigest }
 
     nonisolated static func decode(_ data: Data, maxPixels: Int) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
@@ -495,6 +484,8 @@ final class DynamicBoundsAttachment: NSTextAttachment {
         proposedLineFragment: CGRect,
         position: CGPoint
     ) -> CGRect {
+        // TextKit lays text out on the main thread and calls this synchronously during layout, but `NSTextAttachment` declares the
+        // method nonisolated, so the compiler cannot know that. The asserted isolation traps if that ever stops being true.
         MainActor.assumeIsolated {
             guard let textContainer else { return lastValidBounds }
             let width = textContainer.size.width

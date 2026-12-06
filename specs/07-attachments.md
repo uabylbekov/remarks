@@ -81,7 +81,7 @@ Numbers are starting points to tune after real use. A file over the limit is ref
 | Drag and drop | iPad, Mac | `.dropDestination` on the editor, accepting `Transferable` file and image types |
 | Paste | all | Pasted image data or file URLs |
 
-All paths end in one function in `NotesCore`: `AttachmentStore.add(data:fileName:type:to:)`. It enforces the limits, downscales images, creates the record, and returns the Markdown to insert at the caret. The editor inserts that text through the normal text-system path, so undo and redo work.
+All paths end in one function in `NotesCore`: `AttachmentStore.add(data:fileName:type:to:)`. It enforces the limits, downscales images, creates the record, and returns the Markdown to insert at the caret. The editor inserts that text through the normal text-system path, so undo and redo work. `add` is two steps: `AttachmentStore.prepare` (reads and downscales an image; needs no model context) and `insert` (creates the record and links the note). The editor runs `prepare` off the main thread and `insert` on it, so a large photo does not freeze typing; a note closed or switched meanwhile gets nothing inserted.
 
 An **Attachments button** goes on the formatting toolbar (Mac window toolbar and the iPhone keyboard bar), a paperclip with a menu: Photo Library, Take Photo, Choose File.
 

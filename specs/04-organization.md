@@ -58,7 +58,7 @@ The window owns the root and pushed folder path together (`FolderNavigation` in 
 
 ### Search
 
-- On iPhone and iPad, a system search field below the navigation title, visible above the note list without pulling to reveal it. Search does not insert an item into the bottom toolbar; that bar keeps the note creation action. Mac keeps its standard toolbar search field.
+- On iPhone and iPad, a system search field below the navigation title, visible above the note list without pulling to reveal it. Search does not insert an item into the bottom toolbar; that bar keeps the note creation action. Known platform limitation: on iOS 27.2 (simulator), returning from a note opened while the list was scrolled to the very bottom leaves the list one bottom-bar height (about 52 pt) higher, because the system briefly drops the list's bottom inset when the pushed note hides the bottom toolbar. This reproduces with a plain `ToolbarItem(placement: .bottomBar)` and no custom code, so the app does not work around it. `returningFromLastNoteInLongListPreservesScrollOffset` records it as a known issue and will report when it stops happening; the device checklist has the manual check. Mac keeps its standard toolbar search field.
 - Every word typed must match somewhere in the note's title, body, or tag names (all words, any order).
 - A scope switch under the field: **All Notes** (default) or **Here** (the selected folder or tag).
 - Recently Deleted is searched only when it is the selected sidebar item.

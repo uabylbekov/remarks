@@ -48,10 +48,12 @@ struct EditorContainer: View {
                 Button("Redo", systemImage: "arrow.uturn.forward") { commands.redo() }
                     .disabled(!commands.isRedoEnabled)
             }
+            .visibilityPriority(.high)
             if commands.isEditing {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(role: .confirm) { commands.endEditing() }
                 }
+                .visibilityPriority(.high)
             }
             #endif
             if isTrashed {

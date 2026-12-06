@@ -1,10 +1,6 @@
 import SwiftUI
 import RemarksCore
 
-#if canImport(UIKit)
-import UIKit
-#endif
-
 /// One title and symbol per formatting command, shared by the Mac toolbar and the iPhone keyboard bar.
 extension MarkdownCommand {
     var title: String {
@@ -87,16 +83,6 @@ extension AttachmentSource {
         case .file: "doc"
         }
     }
-
-    /// The places this device can add an attachment from. The camera is offered only where there is one.
-    static var available: [AttachmentSource] {
-        #if os(iOS)
-        let hasCamera = UIImagePickerController.isSourceTypeAvailable(.camera)
-        return [.photoLibrary] + (hasCamera ? [.camera] : []) + [.file]
-        #else
-        return [.photoLibrary, .file]
-        #endif
-    }
 }
 
 /// A button that runs one formatting command and reflects whether that formatting is active at the caret.
@@ -112,9 +98,7 @@ struct CommandButton: View {
     }
 
     var body: some View {
-        // A command that can be on or off is a toggle: the system fills the button with the tint, in a toolbar and with a
-        // checkmark in a menu, and reports the selected state to VoiceOver. The editor owns the state, so the setter only
-        // runs the command.
+        // The editor owns selection; the toggle sends the command through the text input system.
         Toggle(isOn: Binding(get: { isActive }, set: { _ in perform(command) })) {
             Label(command.title, systemImage: command.systemImage)
         }
@@ -157,16 +141,9 @@ struct FormattingToolbarContent: ToolbarContent {
                 ForEach(EditorCommandCatalog.primary, id: \.self) { item in
                     switch item {
                     case .command(let command):
-                        #if os(iOS)
-                        ToolbarCommandButton(command: command, isActive: isActive(command)) { commands?.perform($0) }
-                        #else
                         CommandButton(command, isActive: isActive(command)) { commands?.perform($0) }
-                        #endif
                     case .attach:
                         AttachMenu { commands?.attach(from: $0) }
-                            #if os(iOS)
-                            .tint(.primary)
-                            #endif
                     }
                 }
                 Menu("More", systemImage: "ellipsis") {
@@ -178,161 +155,20 @@ struct FormattingToolbarContent: ToolbarContent {
                     }
                     .labelStyle(.titleAndIcon)
                 }
-                #if os(iOS)
-                .tint(.primary)
-                #endif
             }
             .disabled(isDisabled)
         }
+        .visibilityPriority(.low)
     }
 }
 
 #if os(iOS)
-private extension View {
-    /// A square the size of the smallest comfortable tap, as the Human Interface Guidelines ask.
-    func touchTarget() -> some View {
-        frame(width: 44, height: 44).contentShape(.rect)
-    }
-}
-
-/// Resolves inherited tint and appearance for the native toolbar and the custom keyboard accessory.
-private struct ActiveTintForegroundProbe: UIViewRepresentable {
-    var tint: Binding<Color>? = nil
-    var foreground: Binding<Color>? = nil
-
-    final class ProbeView: UIView {
-        var onResolve: ((UIColor, UITraitCollection) -> Void)?
-
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            backgroundColor = .clear
-            isUserInteractionEnabled = false
-            isAccessibilityElement = false
-            registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (view: ProbeView, _) in
-                view.onResolve?(view.tintColor, view.traitCollection)
-            }
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) is not supported")
-        }
-
-        override func tintColorDidChange() {
-            super.tintColorDidChange()
-            onResolve?(tintColor, traitCollection)
-        }
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            onResolve?(tintColor, traitCollection)
-        }
-    }
-
-    final class Coordinator {
-        var lastTintKey: String?
-        var lastIsDark: Bool?
-        var lastAppearance: UIUserInterfaceStyle?
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        let coordinator = context.coordinator
-        view.onResolve = { tintColor, traits in
-            let resolvedTint = tintColor.resolvedColor(with: traits)
-            var tr: CGFloat = 0, tg: CGFloat = 0, tb: CGFloat = 0, ta: CGFloat = 0
-            resolvedTint.getRed(&tr, green: &tg, blue: &tb, alpha: &ta)
-            let tintKey = "\(Int((tr * 255).rounded()))-\(Int((tg * 255).rounded()))-\(Int((tb * 255).rounded()))"
-
-            var resolvedFg: UIColor = .white
-            traits.performAsCurrent {
-                resolvedFg = EditorTheme.contrastingForeground(over: resolvedTint)
-            }
-            var fr: CGFloat = 0, fg: CGFloat = 0, fb: CGFloat = 0, fa: CGFloat = 0
-            resolvedFg.getRed(&fr, green: &fg, blue: &fb, alpha: &fa)
-            let isDark = (fr + fg + fb) < 1.5
-
-            guard coordinator.lastTintKey != tintKey || coordinator.lastIsDark != isDark || coordinator.lastAppearance != traits.userInterfaceStyle else { return }
-            coordinator.lastTintKey = tintKey
-            coordinator.lastIsDark = isDark
-            coordinator.lastAppearance = traits.userInterfaceStyle
-            // Native toolbar toggles choose their own ink. Use a semantic tint when the inherited color
-            // cannot contrast with that ink; foreground overrides aren't honored by the native item.
-            let nativeInk = traits.userInterfaceStyle == .dark
-                ? RGB(red: 0, green: 0, blue: 0)
-                : RGB(red: 1, green: 1, blue: 1)
-            let tintRGB = RGB(red: Double(tr), green: Double(tg), blue: Double(tb))
-            let toolbarTint = nativeInk.contrast(with: tintRGB) >= 4.5
-                ? resolvedTint : UIColor.label.resolvedColor(with: traits)
-            let nextTint = Color(uiColor: toolbarTint)
-            let nextForeground = Color(uiColor: resolvedFg)
-            DispatchQueue.main.async {
-                tint?.wrappedValue = nextTint
-                foreground?.wrappedValue = nextForeground
-            }
-        }
-        return view
-    }
-
-    func updateUIView(_ uiView: ProbeView, context: Context) {
-        uiView.onResolve?(uiView.tintColor, uiView.traitCollection)
-    }
-}
-
-/// A native toolbar toggle keeps its shared background and identity as formatting changes at the caret.
-private struct ToolbarCommandButton: View {
-    let command: MarkdownCommand
-    let isActive: Bool
-    let perform: (MarkdownCommand) -> Void
-    @State private var activeTint = Color(uiColor: .tintColor)
-
-    var body: some View {
-        Toggle(isOn: Binding(get: { isActive }, set: { _ in perform(command) })) {
-            Label {
-                Text(command.title)
-            } icon: {
-                Image(systemName: command.systemImage)
-            }
-        }
-        .toggleStyle(.button)
-        .tint(isActive ? activeTint : Color.primary)
-        .background {
-            ActiveTintForegroundProbe(tint: $activeTint)
-                .frame(width: 0, height: 0)
-        }
-    }
-}
-
-/// A formatting command in the keyboard bar. An active command is filled with the tint, as the selected button of a
-/// toolbar is, so the bar and the navigation bar mark formatting the same way. The default style would only wash the
-/// button with a pale tint.
-private struct KeyboardCommandButton: View {
-    let command: MarkdownCommand
-    let isActive: Bool
-    let activeForeground: Color
-    let perform: (MarkdownCommand) -> Void
-
-    var body: some View {
-        if isActive {
-            CommandButton(command, isActive: true, perform: perform)
-                .buttonStyle(.borderedProminent)
-                .foregroundStyle(activeForeground)
-        } else {
-            CommandButton(command, isActive: false, perform: perform)
-                .foregroundStyle(.primary)
-        }
-    }
-}
-
 /// The bar above the keyboard: every control of the catalog, in its order, in a scrolling glass capsule. It floats with a
 /// gap above the keyboard, like the system's own bars. Done is in the navigation bar.
 struct KeyboardFormattingBar: View {
     let commands: EditorCommands?
     let perform: (MarkdownCommand) -> Void
     let attach: (AttachmentSource) -> Void
-    @State private var activeForeground = Color(uiColor: EditorTheme.contrastingForeground(over: .tintColor))
 
     private var formattingDisabled: Bool {
         commands?.isEditingTableCell == true || commands?.isReadOnly == true
@@ -347,18 +183,24 @@ struct KeyboardFormattingBar: View {
                             switch item {
                             case .command(let command):
                                 let active = !formattingDisabled && commands?.activeCommands.contains(command) == true
-                                KeyboardCommandButton(
-                                    command: command,
-                                    isActive: active,
-                                    activeForeground: activeForeground,
-                                    perform: perform
-                                )
-                                .touchTarget()
+                                // As in the navigation toolbar: the active command is filled with the tint, the rest are primary.
+                                Group {
+                                    if active {
+                                        CommandButton(command, isActive: true, perform: perform)
+                                            .buttonStyle(.borderedProminent)
+                                            // The tint is lighter in Dark Mode, so the symbol takes the background color: white
+                                            // in Light Mode, black in Dark Mode.
+                                            .foregroundStyle(Color(.systemBackground))
+                                    } else {
+                                        CommandButton(command, isActive: false, perform: perform)
+                                            .tint(.primary)
+                                    }
+                                }
+                                .frame(minWidth: 44, minHeight: 44)
                             case .attach:
                                 AttachMenu(attach: attach)
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(.primary)
-                                    .touchTarget()
+                                    .tint(.primary)
+                                    .frame(minWidth: 44, minHeight: 44)
                             }
                         }
                     }
@@ -372,17 +214,10 @@ struct KeyboardFormattingBar: View {
                 .disabled(formattingDisabled)
             }
         }
-        .background {
-            ActiveTintForegroundProbe(foreground: $activeForeground)
-                .frame(width: 0, height: 0)
-        }
         .labelStyle(.iconOnly)
-        .menuStyle(.button)
-        // Round, like the buttons of a toolbar, so an active command is a circle of tint and not a rounded square.
         .buttonBorderShape(.circle)
+        .menuStyle(.button)
         .font(.title3)
-        // Keep accessory icons within the 44pt bar targets even when AX1–AX5 text sizes are active.
-        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .padding(.horizontal, 8)
         .padding(.bottom, 8)
     }

@@ -165,6 +165,18 @@ enum EditorTheme {
         return settings.codeLigatures ? base : withoutLigatures(base)
     }
 
+    /// Whether the font has contextual alternates (how Fira Code and JetBrains Mono build `->` and `!=`) to switch off.
+    /// Read from the font itself, so a font that is added or missing on a device needs no list of its own.
+    static func supportsLigatures(_ choice: FontChoice) -> Bool {
+        let features = CTFontCopyFeatures(font(for: choice, size: 12) as CTFont) as? [[String: Any]] ?? []
+        return features.contains { ($0[kCTFontFeatureTypeIdentifierKey as String] as? Int) == kContextualAlternatesType }
+    }
+
+    /// What the Ligatures toggle shows: on only when the saved choice is on and the font has ligatures. The saved choice itself is kept.
+    static func showsLigaturesOn(_ settings: AppearanceSettings) -> Bool {
+        settings.codeLigatures && supportsLigatures(settings.codeFont)
+    }
+
     /// Fira Code and JetBrains Mono build their symbols (`->`, `!=`) from contextual alternates, so both that and the
     /// common ligature feature are turned off.
     private static func withoutLigatures(_ font: EditorFont) -> EditorFont {
