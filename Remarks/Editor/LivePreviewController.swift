@@ -128,10 +128,6 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         contentStorage.textStorage?.delegate = self
     }
 
-    deinit {
-        widthRefreshTask?.cancel()
-    }
-
     /// Disconnects all TextKit delegates and clears caches when switching to source mode or tearing down the editor.
     func detach() {
         richRenderer.release(requester: richRequester)
@@ -145,8 +141,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         onTablesChanged = nil
         onCodeBlocksChanged = nil
         onNeedsDisplay = nil
-        widthRefreshTask?.cancel()
-        widthRefreshTask = nil
+        widthRefreshDebouncer.cancel()
         applyTableEdit = nil
         placeCaret = nil
         onEnterTable = nil
@@ -365,8 +360,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
     /// Call after text is replaced programmatically (a different note, or a sync update), or when settings change.
     func reload() {
         richRenderer.release(requester: richRequester)
-        widthRefreshTask?.cancel()
-        widthRefreshTask = nil
+        widthRefreshDebouncer.cancel()
         guard let storage = contentStorage?.textStorage else { return }
         version &+= 1
         // A note loaded or styled again is not an edit the caret has to catch up with.
@@ -1445,8 +1439,13 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
 
     // MARK: Width
 
+    /// Observes the width refresh already scheduled by native layout, without forcing a new layout pass.
+    func waitForWidthRefresh() async {
+        await widthRefreshDebouncer.waitForPendingWork()
+    }
+
     private var lastContainerWidth: CGFloat = 0
-    private var widthRefreshTask: Task<Void, Never>?
+    private let widthRefreshDebouncer = Debouncer(delay: .milliseconds(150))
 
     /// Prose, code blocks, attachments, complete table grids, and fitted rich previews resize synchronously
     /// via `NSTextLayoutManager` and `DynamicBoundsAttachment`. Only incomplete text-mode tables whose scale
@@ -1480,8 +1479,7 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
 
         let available = width - 2 * linePadding
         guard available > 20 else {
-            widthRefreshTask?.cancel()
-            widthRefreshTask = nil
+            widthRefreshDebouncer.cancel()
             return
         }
         let currentSelection = contentStorage?.textStorage.map { clamped(selection, in: $0) } ?? selection
@@ -1491,15 +1489,12 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
             let fontSize = richFontSize(for: item)
             return richRenderer.reusablePreview(for: item, width: available, dark: dark, fontSize: fontSize, requester: richRequester) == nil
         }
-        widthRefreshTask?.cancel()
         guard needsWidthRefresh else {
-            widthRefreshTask = nil
+            widthRefreshDebouncer.cancel()
             return
         }
-        widthRefreshTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
-            guard let self, !Task.isCancelled else { return }
-            self.widthRefreshTask = nil
+        widthRefreshDebouncer.schedule { [weak self] in
+            guard let self else { return }
             let settledWidth = self.textContainerWidth - 2 * self.linePadding
             guard settledWidth > 20 else { return }
             let settledDark = self.colorScheme == .dark

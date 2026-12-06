@@ -16,6 +16,7 @@ menus, settings, and presentations. Do not replace this engine or change viewpor
 | Native text view | Selection, marked text, native input, scrolling and caret reveal | SwiftUI navigation |
 | TableViewRegistry | Stable SwiftUI table hosts, placement from TextKit geometry, cell bounds conversion, revealing focused cells through native scrolling | Keyboard height estimates or document mutation outside TextEdit |
 | CodeCopyButtonRegistry | Hosted SwiftUI `CodeCopyButton` controls positioned from TextKit opening-row geometry, stable block identity, and transient copied feedback | Source mutation, selection, undo, or persistence |
+| HostedViewRegistry | Shared native host creation, root updates, frames, visibility, and containment for table and copy controls | Table identity, cell focus, copy feedback, or TextKit geometry |
 | EditorCommandCatalog | The one ordered list of formatting controls (first group, then More, Attach included) that the Mac toolbar, the iPad navigation bar and the iPhone keyboard bar all draw from | Executing commands or saving notes |
 | SwiftUI detail view | Querying the selected note and giving EditorContainer its note identity | Editor chrome, text view content insets, keyboard frame calculations |
 
@@ -77,7 +78,16 @@ session path, so container regressions can be tested independently from element 
 
 ## Checks required for editor changes
 
-EditorPresentationTests imports the app in the existing hosted test target. It verifies syntax colors,
+NoteEditor keeps its SwiftUI entry point separate from the iOS and macOS native adapters and preview fixtures.
+Hardware shortcuts dispatch typed MarkdownCommand values; Shift-Tab remains a separate outdent action.
+Debouncer shares cancellation and scheduling for saves, search, preview width refreshes, and Spotlight while preserving each caller's delay.
+
+EditorPresentationTests imports the app in the existing hosted test target. Its layout, snapshot, control, and
+platform checks live in separate files under the same serialized suite. TablePlacementTests and DesktopBehaviorTests
+remain macOS suites. UI checks wait for observable state, queued UI transactions, keyboard notifications, or actual
+pending refresh completion instead of fixed sleeps. Keyboard dismissal checks wait for layout transaction completion
+and for remaining native layer animations to finish. Debouncer cancellation tests await both replaced and current requests
+individually before asserting which work ran. It verifies syntax colors,
 UTF-16 offsets after edits, unchanged source, formatting command coverage, native code-line/caret containment, and
 SwiftUI container allocation during portrait/landscape resizing. RemarksCore tests cover parsing and transactions.
 These are complementary to device checks.

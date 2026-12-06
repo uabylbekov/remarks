@@ -11,11 +11,8 @@ import AppKit
 /// and keeps its frame synchronized with TextKit 2 layout without altering the Markdown storage.
 @MainActor
 final class CodeCopyButtonRegistry {
-    #if canImport(UIKit)
-    private typealias Host = UIHostingController<CodeCopyButton>
-    #else
-    private typealias Host = NSHostingView<CodeCopyButton>
-    #endif
+    private typealias Host = HostedViewRegistry<CodeCopyButton>.Host
+    private let hosts: HostedViewRegistry<CodeCopyButton>
 
     private struct Placed {
         let host: Host
@@ -27,9 +24,6 @@ final class CodeCopyButtonRegistry {
     }
 
     private weak var container: OverlayContainer?
-    #if canImport(UIKit)
-    private weak var parentViewController: UIViewController?
-    #endif
     private weak var preview: LivePreviewController?
     private let origin: () -> CGPoint
     private let copyToPasteboard: (String) -> Void
@@ -43,7 +37,7 @@ final class CodeCopyButtonRegistry {
         copyToPasteboard: @escaping (String) -> Void = { UIPasteboard.general.string = $0 }
     ) {
         self.container = container
-        self.parentViewController = parentViewController
+        hosts = HostedViewRegistry(parentViewController: parentViewController)
         self.copyToPasteboard = copyToPasteboard
         self.origin = { [weak container] in
             guard let view = container as? UITextView else { return .zero }
@@ -60,6 +54,7 @@ final class CodeCopyButtonRegistry {
         }
     ) {
         self.container = container
+        hosts = HostedViewRegistry()
         self.copyToPasteboard = copyToPasteboard
         self.origin = { [weak container] in
             (container as? NSTextView)?.textContainerOrigin ?? .zero
@@ -97,7 +92,7 @@ final class CodeCopyButtonRegistry {
     private func resetButtons() {
         for entry in placed.values {
             entry.resetTask?.cancel()
-            remove(entry.host)
+            hosts.remove(entry.host)
         }
         placed.removeAll()
     }
@@ -125,7 +120,7 @@ final class CodeCopyButtonRegistry {
 
             if var current = placed[id] {
                 if current.frame != frame {
-                    setFrame(frame, of: current.host)
+                    hosts.setFrame(frame, of: current.host)
                     current.frame = frame
                 }
                 if current.isEmpty != item.isEmpty || current.side != item.frame.width {
@@ -136,17 +131,17 @@ final class CodeCopyButtonRegistry {
                         current.resetTask = nil
                         current.isCopied = false
                     }
-                    setRootView(
+                    hosts.setRootView(
                         makeButton(id: id, side: item.frame.width, isEmpty: item.isEmpty, isCopied: current.isCopied),
                         of: current.host
                     )
                 }
-                setHidden(false, of: current.host)
+                hosts.setHidden(false, of: current.host)
                 placed[id] = current
             } else {
                 let view = makeButton(id: id, side: item.frame.width, isEmpty: item.isEmpty, isCopied: false)
-                let host = makeHost(view, in: container)
-                setFrame(frame, of: host)
+                let host = hosts.makeHost(view, in: container)
+                hosts.setFrame(frame, of: host)
                 placed[id] = Placed(
                     host: host,
                     frame: frame,
@@ -159,12 +154,12 @@ final class CodeCopyButtonRegistry {
         }
 
         for (id, entry) in placed where !laidOut.contains(id) && preview.codeBlockIndex(for: id) != nil {
-            setHidden(true, of: entry.host)
+            hosts.setHidden(true, of: entry.host)
         }
 
         for (id, entry) in placed where preview.codeBlockIndex(for: id) == nil {
             entry.resetTask?.cancel()
-            remove(entry.host)
+            hosts.remove(entry.host)
             placed[id] = nil
         }
     }
@@ -174,7 +169,7 @@ final class CodeCopyButtonRegistry {
         copyToPasteboard(body)
         entry.resetTask?.cancel()
         entry.isCopied = true
-        setRootView(
+        hosts.setRootView(
             makeButton(id: id, side: entry.side, isEmpty: entry.isEmpty, isCopied: true),
             of: entry.host
         )
@@ -190,59 +185,19 @@ final class CodeCopyButtonRegistry {
         guard var entry = placed[id] else { return }
         entry.resetTask = nil
         entry.isCopied = false
-        setRootView(
+        hosts.setRootView(
             makeButton(id: id, side: entry.side, isEmpty: entry.isEmpty, isCopied: false),
             of: entry.host
         )
         placed[id] = entry
     }
 
-    // MARK: Platform
-
     #if canImport(UIKit)
     private func hostFrame(for placementFrame: CGRect) -> CGRect {
         let outset = (EditorTheme.copyButtonHitSide(circle: placementFrame.width) - placementFrame.width) / 2
         return placementFrame.insetBy(dx: -outset, dy: -outset)
     }
-
-    private func makeHost(_ view: CodeCopyButton, in container: UIView) -> Host {
-        let host = UIHostingController(rootView: view)
-        host.sizingOptions = []
-        host.view.backgroundColor = .clear
-        var parent = parentViewController
-        if parent == nil {
-            var responder: UIResponder? = container
-            while let next = responder?.next, !(responder is UIViewController) { responder = next }
-            parent = responder as? UIViewController
-        }
-        if let parent { parent.addChild(host) }
-        container.addSubview(host.view)
-        parent.map { host.didMove(toParent: $0) }
-        return host
-    }
-
-    private func setRootView(_ view: CodeCopyButton, of host: Host) { host.rootView = view }
-    private func setFrame(_ frame: CGRect, of host: Host) { host.view.frame = frame }
-    private func setHidden(_ hidden: Bool, of host: Host) { if host.view.isHidden != hidden { host.view.isHidden = hidden } }
-
-    private func remove(_ host: Host) {
-        host.willMove(toParent: nil)
-        host.view.removeFromSuperview()
-        host.removeFromParent()
-    }
     #else
     private func hostFrame(for placementFrame: CGRect) -> CGRect { placementFrame }
-
-    private func makeHost(_ view: CodeCopyButton, in container: NSView) -> Host {
-        let host = NSHostingView(rootView: view)
-        host.sizingOptions = []
-        container.addSubview(host)
-        return host
-    }
-
-    private func setRootView(_ view: CodeCopyButton, of host: Host) { host.rootView = view }
-    private func setFrame(_ frame: CGRect, of host: Host) { host.frame = frame }
-    private func setHidden(_ hidden: Bool, of host: Host) { if host.isHidden != hidden { host.isHidden = hidden } }
-    private func remove(_ host: Host) { host.removeFromSuperview() }
     #endif
 }

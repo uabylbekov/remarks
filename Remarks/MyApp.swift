@@ -180,7 +180,8 @@ private struct SpotlightSync: ViewModifier {
             let service = NotesService(modelContainer: context.container)
             let indexed = IndexedNotes()
             await sync(service, indexed)
-            let debounce = Debounce()
+            // Saves come in bursts while typing, so the index is brought up to date three seconds after the last one.
+            let debounce = Debouncer(delay: .seconds(3))
             let syncSoon: @MainActor @Sendable () -> Void = {
                 debounce.schedule { await sync(service, indexed) }
             }
@@ -200,27 +201,6 @@ private struct SpotlightSync: ViewModifier {
                 }
             }
             await debounce.cancelAndWait()
-        }
-    }
-
-    /// Runs the latest request three seconds after the last one. Saves come in bursts while typing, so every request
-    /// restarts the wait.
-    @MainActor private final class Debounce {
-        private var pending: Task<Void, Never>?
-
-        func schedule(_ work: @escaping @MainActor () async -> Void) {
-            pending?.cancel()
-            pending = Task {
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled else { return }
-                await work()
-            }
-        }
-
-        func cancelAndWait() async {
-            pending?.cancel()
-            await pending?.value
-            pending = nil
         }
     }
 

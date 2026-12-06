@@ -48,7 +48,7 @@ final class EditorSession {
     private var pendingAppearance: (revision: Int, colorScheme: ColorScheme)?
     /// The text last loaded into, or saved from, the editor. See `EditorSync`.
     private var baseBody = ""
-    private var saveTask: Task<Void, Never>?
+    private let saveDebouncer = Debouncer(delay: EditorSession.saveDelay)
     private var undoObserverTasks: [Task<Void, Never>] = []
     private var hasPendingEdits = false
     private(set) var isApplyingEdit = false
@@ -71,7 +71,6 @@ final class EditorSession {
     }
 
     deinit {
-        saveTask?.cancel()
         for task in undoObserverTasks { task.cancel() }
     }
 
@@ -94,8 +93,7 @@ final class EditorSession {
     /// Flushes any pending edits and tears down observers, preview delegates, and caches.
     func detach() {
         flushSave()
-        saveTask?.cancel()
-        saveTask = nil
+        saveDebouncer.cancel()
         cancelUndoObservers()
         preview?.detach()
         preview = nil
@@ -423,8 +421,7 @@ final class EditorSession {
     }
 
     func flushSave() {
-        saveTask?.cancel()
-        saveTask = nil
+        saveDebouncer.cancel()
         guard let host, !note.isDeleted, note.modelContext != nil, note.isReadable else { return }
         // Don't read uncommitted IME marked text into the model, but still persist any prior committed edits.
         if !host.isComposing() {
@@ -443,11 +440,6 @@ final class EditorSession {
     func scheduleSave() {
         // The observable note drives list previews immediately; disk writes remain debounced.
         if let host { saveIfTyped(host.nativeText()) }
-        saveTask?.cancel()
-        saveTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.saveDelay)
-            guard !Task.isCancelled else { return }
-            self?.flushSave()
-        }
+        saveDebouncer.schedule { [weak self] in self?.flushSave() }
     }
 }

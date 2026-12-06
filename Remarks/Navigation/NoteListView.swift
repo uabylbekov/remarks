@@ -27,7 +27,7 @@ struct NoteListView: View {
     @Query(sort: \Tag.name) private var tags: [Tag]
     @State private var searchText = ""
     @State private var appliedQuery = ""
-    @State private var pendingQuery: Task<Void, Never>?
+    @State private var queryDebouncer = Debouncer(delay: .milliseconds(200))
     @State private var searchEverywhere = true
 
     private var liveFolders: [Folder] {
@@ -55,22 +55,18 @@ struct NoteListView: View {
             get: { searchText },
             set: { newValue in
                 searchText = newValue
-                pendingQuery?.cancel()
                 guard !newValue.isEmpty else {
+                    queryDebouncer.cancel()
                     appliedQuery = ""
                     return
                 }
-                pendingQuery = Task {
-                    try? await Task.sleep(for: .milliseconds(200))
-                    guard !Task.isCancelled else { return }
-                    appliedQuery = newValue
-                }
+                queryDebouncer.schedule { appliedQuery = newValue }
             }
         )
     }
 
     private func clearSearch() {
-        pendingQuery?.cancel()
+        queryDebouncer.cancel()
         searchText = ""
         appliedQuery = ""
     }

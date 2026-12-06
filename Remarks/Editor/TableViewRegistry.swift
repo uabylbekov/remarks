@@ -3,10 +3,8 @@ import RemarksCore
 
 #if canImport(UIKit)
 import UIKit
-typealias OverlayContainer = UIView
 #else
 import AppKit
-typealias OverlayContainer = NSView
 
 #endif
 
@@ -14,11 +12,8 @@ typealias OverlayContainer = NSView
 /// is laid out. The views belong to the text view, so they scroll with the text.
 @MainActor
 final class TableViewRegistry {
-    #if canImport(UIKit)
-    private typealias Host = UIHostingController<TableGridView>
-    #else
-    private typealias Host = NSHostingView<TableGridView>
-    #endif
+    private typealias Host = HostedViewRegistry<TableGridView>.Host
+    private let hosts: HostedViewRegistry<TableGridView>
 
     private struct Placed {
         let host: Host
@@ -31,9 +26,6 @@ final class TableViewRegistry {
     }
 
     private weak var container: OverlayContainer?
-    #if canImport(UIKit)
-    private weak var parentViewController: UIViewController?
-    #endif
     private weak var preview: LivePreviewController?
     /// Where the text container starts inside the text view.
     private let origin: () -> CGPoint
@@ -68,7 +60,7 @@ final class TableViewRegistry {
     #if canImport(UIKit)
     init(container: OverlayContainer, parentViewController: UIViewController? = nil) {
         self.container = container
-        self.parentViewController = parentViewController
+        hosts = HostedViewRegistry(parentViewController: parentViewController)
         self.origin = { [weak container] in
             guard let view = container as? UITextView else { return .zero }
             return CGPoint(x: view.textContainerInset.left, y: view.textContainerInset.top)
@@ -77,6 +69,7 @@ final class TableViewRegistry {
     #else
     init(container: OverlayContainer) {
         self.container = container
+        hosts = HostedViewRegistry()
         self.origin = { [weak container] in
             (container as? NSTextView)?.textContainerOrigin ?? .zero
         }
@@ -156,7 +149,7 @@ final class TableViewRegistry {
     }
 
     private func resetTables() {
-        for entry in placed.values { remove(entry.host) }
+        for entry in placed.values { hosts.remove(entry.host) }
         placed.removeAll()
         requests.removeAll()
         focusedCell = nil
@@ -208,7 +201,7 @@ final class TableViewRegistry {
                     || current.isOuterEditorFocused != isOuterEditorFocused
                     || (request != nil && current.request != request)
                 if needsRootUpdate {
-                    setRootView(makeView(), of: current.host)
+                    hosts.setRootView(makeView(), of: current.host)
                     current.table = item.table
                     current.appearanceRevision = appearanceRevision
                     current.isEditable = isEditable
@@ -220,14 +213,14 @@ final class TableViewRegistry {
                 }
                 if current.frame != frame {
                     if focusedCell?.id == id { focusedFrameChanged = true }
-                    setFrame(frame, of: current.host)
+                    hosts.setFrame(frame, of: current.host)
                     current.frame = frame
                 }
-                setHidden(false, of: current.host)
+                hosts.setHidden(false, of: current.host)
                 placed[id] = current
             } else {
-                let host = makeHost(makeView(), in: container)
-                setFrame(frame, of: host)
+                let host = hosts.makeHost(makeView(), in: container)
+                hosts.setFrame(frame, of: host)
                 if request != nil { requests[id] = nil }
                 placed[id] = Placed(
                     host: host,
@@ -246,12 +239,12 @@ final class TableViewRegistry {
         // so it is hidden until the text view lays the table out, which it does as the table scrolls into view. A table
         // with a cell being edited stays: it is on screen, and hiding it would take the keyboard from the cell.
         for (id, entry) in placed where !laidOut.contains(id) && preview.tableIndex(for: id) != nil && focusedCell?.id != id {
-            setHidden(true, of: entry.host)
+            hosts.setHidden(true, of: entry.host)
         }
 
         // Missing geometry during a resize is temporary, not a deleted table.
         for (id, entry) in placed where preview.tableIndex(for: id) == nil {
-            remove(entry.host)
+            hosts.remove(entry.host)
             placed[id] = nil
             requests[id] = nil
             if focusedCell?.id == id { focusedCell = nil }
@@ -259,46 +252,4 @@ final class TableViewRegistry {
         if focusedFrameChanged { revealFocusedCell() }
     }
 
-    // MARK: Platform
-
-    #if canImport(UIKit)
-    private func makeHost(_ view: TableGridView, in container: UIView) -> Host {
-        let host = UIHostingController(rootView: view)
-        host.sizingOptions = []
-        host.view.backgroundColor = .clear
-        // A hosting controller works best as a child of the screen's controller, so keyboard and focus follow it.
-        var parent = parentViewController
-        if parent == nil {
-            var responder: UIResponder? = container
-            while let next = responder?.next, !(responder is UIViewController) { responder = next }
-            parent = responder as? UIViewController
-        }
-        if let parent { parent.addChild(host) }
-        container.addSubview(host.view)
-        parent.map { host.didMove(toParent: $0) }
-        return host
-    }
-
-    private func setRootView(_ view: TableGridView, of host: Host) { host.rootView = view }
-    private func setFrame(_ frame: CGRect, of host: Host) { host.view.frame = frame }
-    private func setHidden(_ hidden: Bool, of host: Host) { if host.view.isHidden != hidden { host.view.isHidden = hidden } }
-
-    private func remove(_ host: Host) {
-        host.willMove(toParent: nil)
-        host.view.removeFromSuperview()
-        host.removeFromParent()
-    }
-    #else
-    private func makeHost(_ view: TableGridView, in container: NSView) -> Host {
-        let host = NSHostingView(rootView: view)
-        host.sizingOptions = []
-        container.addSubview(host)
-        return host
-    }
-
-    private func setRootView(_ view: TableGridView, of host: Host) { host.rootView = view }
-    private func setFrame(_ frame: CGRect, of host: Host) { host.frame = frame }
-    private func setHidden(_ hidden: Bool, of host: Host) { if host.isHidden != hidden { host.isHidden = hidden } }
-    private func remove(_ host: Host) { host.removeFromSuperview() }
-    #endif
 }
