@@ -495,6 +495,8 @@ final class DynamicBoundsAttachment: NSTextAttachment {
         proposedLineFragment: CGRect,
         position: CGPoint
     ) -> CGRect {
+        // TextKit lays text out on the main thread and calls this synchronously during layout, but `NSTextAttachment` declares the
+        // method nonisolated, so the compiler cannot know that. The asserted isolation traps if that ever stops being true.
         MainActor.assumeIsolated {
             guard let textContainer else { return lastValidBounds }
             let width = textContainer.size.width

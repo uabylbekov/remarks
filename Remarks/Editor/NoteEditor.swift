@@ -2,6 +2,7 @@ import SwiftUI
 import ImageIO
 import SwiftData
 import UniformTypeIdentifiers
+import os
 import RemarksCore
 
 #if canImport(UIKit)
@@ -10,6 +11,17 @@ import UIKit
 #elseif canImport(AppKit)
 import AppKit
 #endif
+
+/// The animation for a change in the chrome around the editor (the Done button, the toolbar), or none when the person has asked
+/// for reduced motion. The coordinators are not views, so they cannot read the environment value and read the setting instead.
+@MainActor
+private var chromeAnimation: Animation? {
+    #if canImport(UIKit)
+    UIAccessibility.isReduceMotionEnabled ? nil : .default
+    #else
+    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .default
+    #endif
+}
 
 /// The note editor: a TextKit 2 text view with live Markdown preview (Spec 03).
 /// The stored text is always the real Markdown. Model updates are immediate; disk saves are debounced
@@ -193,19 +205,15 @@ private final class MarkdownUITextView: UITextView {
         var files: [PastedFile] = []
         let preferredTypes: [UTType] = [.png, .jpeg, .heic, .gif]
         for item in board.items {
-            var matched = false
             for type in preferredTypes {
                 if let data = item[type.identifier] as? Data {
                     files.append(PastedFile(data: data, fileName: "Pasted Image.\(type.preferredFilenameExtension ?? "png")", type: type))
-                    matched = true
                     break
                 } else if let image = item[type.identifier] as? UIImage, let data = image.pngData() {
                     files.append(PastedFile(data: data, fileName: "Pasted Image.png", type: .png))
-                    matched = true
                     break
                 }
             }
-            if matched { continue }
         }
         if !files.isEmpty { return files }
         let images = board.images ?? (board.image.map { [$0] } ?? [])
@@ -352,7 +360,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
             }
             tableViews = TableViewRegistry(container: textView, parentViewController: parentViewController)
             tableViews?.onCellFocusChanged = { [weak commands = session.commands] focused in
-                withAnimation { commands?.isEditingTableCell = focused }
+                withAnimation(chromeAnimation) { commands?.isEditingTableCell = focused }
             }
             codeCopyButtons = CodeCopyButtonRegistry(container: textView, parentViewController: parentViewController)
             session.onPreviewChanged = { [weak self] preview in
@@ -362,7 +370,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
                 self?.tableViews?.isOuterEditorFocused = textView?.isFirstResponder == true
                 self?.tableViews?.scheduleUpdate()
                 // Animated, so the navigation bar makes room for Done and takes it away in one motion.
-                withAnimation { self?.session.commands?.isEditorFocused = textView?.isFirstResponder == true }
+                withAnimation(chromeAnimation) { self?.session.commands?.isEditorFocused = textView?.isFirstResponder == true }
             }
             textView.onBackspaceAtStart = { [weak self] in
                 guard let self, let action = self.session.preview?.backspace(at: 0) else { return false }
@@ -616,7 +624,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
                     }
                     let resolvedType = values?.contentType ?? UTType(filenameExtension: url.pathExtension) ?? preferredType
                     let fallbackExt = resolvedType.preferredFilenameExtension ?? "bin"
-                    let baseName = (suggestedName?.isEmpty == false ? suggestedName! : url.lastPathComponent)
+                    let baseName = suggestedName.flatMap { $0.isEmpty ? nil : $0 } ?? url.lastPathComponent
                     let fileName = baseName.isEmpty ? "Attachment.\(fallbackExt)" : baseName
                     continuation.resume(returning: .success(PastedFile(data: data, fileName: fileName, type: resolvedType)))
                 }
@@ -1205,18 +1213,8 @@ private struct NoteTextView: NSViewRepresentable {
                 return false
             }
             let targetNoteID = session.note.id
-            final class Counter: @unchecked Sendable {
-                private let lock = NSLock()
-                private var remaining: Int
-                init(_ count: Int) { self.remaining = count }
-                func decrement() -> Bool {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    remaining -= 1
-                    return remaining == 0
-                }
-            }
-            let counter = Counter(promises.count)
+            // The promised files arrive on `filePromiseQueue`, one callback each; the last one removes the folder.
+            let remaining = OSAllocatedUnfairLock(initialState: promises.count)
             for promise in promises {
                 promise.receivePromisedFiles(atDestination: directory, options: [:], operationQueue: filePromiseQueue) { [weak self] url, error in
                     let outcome: Result<PastedFile, AttachmentError>
@@ -1236,7 +1234,7 @@ private struct NoteTextView: NSViewRepresentable {
                         }
                     }
                     try? FileManager.default.removeItem(at: url)
-                    if counter.decrement() {
+                    if remaining.withLock({ count -> Bool in count -= 1; return count == 0 }) {
                         try? FileManager.default.removeItem(at: directory)
                     }
                     Task { @MainActor [weak self] in

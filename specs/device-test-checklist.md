@@ -41,7 +41,7 @@ This is the riskiest change. It decides what happens when a note changes while i
 
 ## 4. Editor look and feel
 
-- [ ] iPhone, iPad, and Mac: select Synthwave in Appearance settings. Both the preview and an open code block show a subtle glow in Light Mode and the stronger existing glow in Dark Mode; comments do not glow. Increase Contrast suppresses glow in both. Switch repeatedly between Synthwave and the other themes near the row/grid width boundary: selecting a theme does not shift the row. Repeat at the largest accessibility text size and with VoiceOver; selection remains announced and visible through the border.
+- [ ] iPhone, iPad, and Mac: select Synthwave in Appearance settings. Both the preview and an open code block show a subtle glow in Light Mode and the stronger existing glow in Dark Mode; comments do not glow. Increase Contrast suppresses glow in both. Choose Synthwave and the other themes from the system Theme picker. Repeat at the largest accessibility text size and with VoiceOver; the current value and menu checkmark identify the selection.
 
 - [ ] iPhone, iPad, and Mac: in Appearance settings, compare the preview canvas with an open editor in Light and Dark Mode. The canvas (including the row insets) matches the editor; code retains its selected theme background. Try every code theme, Increase Contrast, Reduce Transparency, and the largest accessibility text size. The preview remains readable without clipping, and VoiceOver reads the combined sample.
 
@@ -54,7 +54,7 @@ This is the riskiest change. It decides what happens when a note changes while i
 | 4.5 | Type `- [ ]` and Return | A new checkbox line; tapping a box toggles it |
 | 4.6 | Select text and press ⌘B, ⌘I (Mac) | Bold and italic wrap the selection |
 | 4.7 | iPad with a hardware keyboard, language set to German (then Japanese): in a note, hold the ⌘ key | The shortcut list shows Fett, Kursiv, Inline-Code, Link, Codeblock and Listeneinzug verkleinern (and the Japanese names), not English |
-| 4.8 | Mac toolbar and iPhone keyboard bar: put the caret in bold text, then in a bullet list. On the Mac also open the More menu. Repeat in Dark Mode, with Increase Contrast, and with VoiceOver on | Bold and the bullet list buttons are filled with the accent color while the caret is in them (a light pill on the iPhone bar), and the Mac More menu shows a checkmark by an active item. The active ones are easy to tell from the others in Dark Mode with Increase Contrast. VoiceOver reads an active button as selected. Tapping an active button turns that format off |
+| 4.8 | Mac toolbar and iPhone keyboard bar: put the caret in bold text, then in a bullet list. On the Mac also open the More menu. Repeat in Dark Mode, with Increase Contrast, and with VoiceOver on | Bold and the bullet list toggles show their native selected appearance while the caret is in them, and the More menu shows a checkmark by an active item. The active ones are easy to tell from the others in Dark Mode with Increase Contrast. VoiceOver reads an active button as selected. Tapping an active button turns that format off |
 
 ## 5. Appearance settings (Spec 11)
 
@@ -216,7 +216,7 @@ Remaining checks on iPhone, iPad, and Mac:
 ## Undo, redo, and Done on iPhone and iPad
 
 - [ ] iPhone: open a note. The navigation bar shows Back, Undo, Redo and `…`, with Undo and Redo dimmed. Tap into the text: a Done button (a checkmark) appears at the right, and the keyboard bar above the keyboard has formatting buttons only, with no Hide Keyboard button.
-- [ ] In the keyboard bar, an active command (put the caret in a bulleted line, or bold text) is a solid circle of the tint with a contrasting symbol (white or dark depending on tint and appearance), like the selected button of the iPad toolbar, in Light and Dark Mode, with Increase Contrast, and with custom/bright accent tints.
+- [ ] In the keyboard bar, an active command (put the caret in a bulleted line, or bold text) is a solid tint circle like the iPad toolbar's, with the other commands in the primary color. Symbols remain readable in Light and Dark Mode, Increase Contrast, and Reduce Transparency. At the largest accessibility text size the bar grows, and every command remains reachable by scrolling.
 - [ ] Type, then tap Undo: the typing goes, Undo dims and Redo lights up. Tap Redo: it comes back. Make several edits (typing, a list, bold): each Undo steps back one, as shaking the device does.
 - [ ] Tap into the text and tap Done, a few times: the undo, redo and `…` group slides over and Done grows out of it in one motion, and on the way out Done folds back into the group. Nothing jumps first and fades in afterwards.
 - [ ] Tap Done: the keyboard goes away and Done disappears. Open a different note: Undo and Redo start dimmed.
@@ -224,3 +224,18 @@ Remaining checks on iPhone, iPad, and Mac:
 - [ ] A note in Recently Deleted: Undo and Redo are dimmed and there is no Done. Restore (a tray with an up arrow) looks different from Undo (a curved back arrow), in the navigation bar, the swipe action, and the context menu.
 - [ ] iPad full width: Undo, Redo, Done and the formatting buttons share the bar, with the last ones folded into the `»` menu when it is narrow. The keyboard bar is not shown above the on-screen keyboard. Resize into Split View and back: the keyboard bar comes and goes with the width, with the keyboard up.
 - [ ] Largest accessibility text size and VoiceOver: Undo, Redo and Done are all reachable and read by name, and the navigation bar is not cut off. The Hide Keyboard string is no longer used.
+
+## Native SwiftUI controls
+
+- [ ] On iPhone and iPad, change between compact and regular widths while editing. Formatting appears in the keyboard accessory or navigation toolbar, respectively. At constrained widths, Undo, Redo, and Done remain available before formatting actions overflow.
+- [ ] With VoiceOver, activate a formatting toggle twice: its state and the Markdown update each time. Done dismisses the keyboard; Undo reverses the formatting.
+- [ ] In Appearance settings, open the Theme picker, choose every theme, and reopen the menu. The checkmark, current value, preview, and open editor follow the selection. Repeat in German and Japanese, at accessibility text sizes, and with Dark Mode and Increase Contrast.
+
+## Note list scroll position
+
+- [ ] iPhone: open All Notes, scroll to the very bottom, open the last note, and go back (Back button and edge swipe). Known platform limitation (iOS 27.2 simulator): the list may come back about 52 pt higher, because the system briefly drops its bottom inset while the pushed note hides the bottom toolbar. Mid-list positions must be unchanged. Re-check on each new iOS release; if the shift is gone, remove this note.
+- [ ] Appearance settings, Code: with SF Mono, Menlo, Courier New, or IBM Plex Mono the Ligatures switch is dimmed and off, and nothing in the list moves. Choose Fira Code or JetBrains Mono: it is enabled again and shows its saved value. Check at the largest accessibility text size and with VoiceOver (a dimmed control is announced as dimmed).
+
+- [ ] Turn on Reduce Motion (iPhone: Settings > Accessibility > Motion; Mac: System Settings > Accessibility > Display). Tap into a note and then tap Done, and focus a table cell: the Done button and the toolbar change appear and disappear without the slide. With Reduce Motion off they animate as before.
+
+- [ ] Add five large photos from the library at once (iPhone and Mac), and paste a large image: the editor stays responsive and typing does not stall while they are added; each photo appears in the order chosen. Close the note while they are being added: nothing is inserted into another note. Not measured yet: no before/after timing of the freeze exists.
