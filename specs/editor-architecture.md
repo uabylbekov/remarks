@@ -7,7 +7,7 @@ menus, settings, and presentations. Do not replace this engine or change viewpor
 
 | Component | Owns | Must not own |
 |---|---|---|
-| NotesCore | Source parsing, syntax tokens, validated TextEdit transactions | View geometry, keyboard insets, persistence timing |
+| RemarksCore | Source parsing, syntax tokens, validated TextEdit transactions | View geometry, keyboard insets, persistence timing |
 | EditorSession | Note identity, composition protection, undo/save integration, external edits | Keyboard layout, toolbar appearance |
 | RichPreviewRenderer / RichPreviewWebRenderer / RichPreviewCache | Per-editor render requests, serial WebKit lifecycle, generation-safe cancellation, and byte-bounded reusable snapshots | Native input, persistence, or modifying Markdown |
 | LivePreviewController and elements | Display-only paragraphs, syntax colors, element metrics | Rewriting source, view safe areas |
@@ -37,8 +37,10 @@ menus, settings, and presentations. Do not replace this engine or change viewpor
    `.automatic` ignores content shorter than the view. UIKit supplies the bars' safe area itself. The keyboard overlap,
    which UIKit's `keyboardLayoutGuide` reports, contributes additional scrollable space through the native text view's content inset. Text then
    starts below the bars, scrolls under them and under the keyboard bar, and stays clear of the keyboard at rest. There
-   is no outer ScrollView, keyboard notification handling, or toolbar-height constant.
-5. Formatting is implemented by NotesCore TextEdit transactions and applied through the platform coordinator and
+   is no outer ScrollView or toolbar-height constant. `NativeEditorViewController` does observe the keyboard's show and hide
+   notifications, only to animate that bottom inset with the keyboard's own curve, because `keyboardLayoutGuide` can keep
+   reporting the accessory bar's height after dismissal begins.
+5. Formatting is implemented by RemarksCore TextEdit transactions and applied through the platform coordinator and
    EditorSession. Toolbar surfaces do not edit the model directly.
 6. On iOS one column wide, every formatting command and the attachment menu are in the bar above the keyboard: a
    scrolling glass capsule built from EditorCommandCatalog, floating with a gap above the keyboard. It is SwiftUI
@@ -54,7 +56,7 @@ menus, settings, and presentations. Do not replace this engine or change viewpor
 7. Document toolbar commands are disabled while a table cell owns input. Cell editing
    must never accidentally apply a command to the document’s previous selection.
 8. A note switch replaces the editor identity. Composition is not interrupted by appearance or model updates.
-9. Block and inline math are parsed in NotesCore alongside other Markdown constructs; render requests never implement a second grammar. New block behavior belongs in a MarkdownElement; changing a block must not change safe areas, toolbar layout, or
+9. Block and inline math are parsed in RemarksCore alongside other Markdown constructs; render requests never implement a second grammar. New block behavior belongs in a MarkdownElement; changing a block must not change safe areas, toolbar layout, or
    persistence. New formatting commands must be added to the shared catalog and covered by a transaction test.
 10. Code cards use NSTextLayoutFragment top/bottom margins and actual text-line bounds. Hidden code fences retain
     normal font metrics through a same-length display projection. Never move the caret independently of its line.
@@ -77,7 +79,7 @@ session path, so container regressions can be tested independently from element 
 
 EditorPresentationTests imports the app in the existing hosted test target. It verifies syntax colors,
 UTF-16 offsets after edits, unchanged source, formatting command coverage, native code-line/caret containment, and
-SwiftUI container allocation during portrait/landscape resizing. NotesCore tests cover parsing and transactions.
+SwiftUI container allocation during portrait/landscape resizing. RemarksCore tests cover parsing and transactions.
 These are complementary to device checks.
 
 For viewport or toolbar changes, check iPhone and iPad in portrait and landscape, narrow and wide columns, empty and
