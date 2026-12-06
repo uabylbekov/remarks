@@ -11,10 +11,9 @@ final class MarkdownAccessoryView: UIInputView {
     init(
         commands: EditorCommands?,
         onCommand: @escaping (MarkdownCommand) -> Void,
-        onAttach: @escaping (AttachmentSource) -> Void,
-        onDismiss: @escaping () -> Void
+        onAttach: @escaping (AttachmentSource) -> Void
     ) {
-        host = UIHostingController(rootView: KeyboardFormattingBar(commands: commands, perform: onCommand, attach: onAttach, dismiss: onDismiss))
+        host = UIHostingController(rootView: KeyboardFormattingBar(commands: commands, perform: onCommand, attach: onAttach))
         // The default style draws no background of its own, so only the glass is visible.
         super.init(frame: .zero, inputViewStyle: .default)
         allowsSelfSizing = true

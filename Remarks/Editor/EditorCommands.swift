@@ -26,9 +26,37 @@ final class EditorCommands {
     /// Formatting commands currently active at the caret or selection, used to highlight toolbar / keyboard bar buttons.
     var activeCommands: Set<MarkdownCommand> = []
 
+    /// Whether the editor's text view has the keyboard. Set by the iOS editor.
+    var isEditorFocused = false
+    /// Whether the keyboard is up for this note: in the text, or in a table cell inside it. Done is offered while it is.
+    var isEditing: Bool { isEditorFocused || isEditingTableCell }
+
+    /// What the text view's undo manager can do now. The session keeps these up to date.
+    var canUndo = false
+    var canRedo = false
+    /// Undo and redo follow formatting: off while a table cell owns input (its own text field undoes its own typing) and
+    /// while the note is read-only.
+    var isUndoEnabled: Bool { canUndo && !isEditingTableCell && !isReadOnly }
+    var isRedoEnabled: Bool { canRedo && !isEditingTableCell && !isReadOnly }
+    @ObservationIgnored var undoHandler: (() -> Void)?
+    @ObservationIgnored var redoHandler: (() -> Void)?
+    @ObservationIgnored var endEditingHandler: (() -> Void)?
+
     func perform(_ command: MarkdownCommand) {
         guard !isEditingTableCell, !isReadOnly else { return }
         handler?(command)
+    }
+    func undo() {
+        guard isUndoEnabled else { return }
+        undoHandler?()
+    }
+    func redo() {
+        guard isRedoEnabled else { return }
+        redoHandler?()
+    }
+    /// Gives up the keyboard.
+    func endEditing() {
+        endEditingHandler?()
     }
     func pasted(_ files: [PastedFile]) {
         guard !isReadOnly else { return }

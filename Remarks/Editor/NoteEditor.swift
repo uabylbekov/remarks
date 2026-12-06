@@ -79,15 +79,39 @@ private final class MarkdownUITextView: UITextView {
     var onLayout: (() -> Void)?
     /// Called when the text view gains or loses the keyboard.
     var onFocusChange: (() -> Void)?
+    /// The bar above the keyboard. Only a window one column wide has it: wider, the navigation bar has the same buttons.
+    var compactInputAccessory: UIView? {
+        didSet { updateInputAccessory() }
+    }
     /// UIKit sends nothing to the delegate for Backspace at the very start of the text, so the editor gets it here.
     /// Returns true when it handled the key.
     var onBackspaceAtStart: (() -> Bool)?
     private var previousViewportSize: CGSize = .zero
     private var needsCaretReveal = false
+    private var traitRegistration: (any UITraitChangeRegistration)?
 
     func scheduleCaretReveal() {
         needsCaretReveal = true
         setNeedsLayout()
+    }
+
+    private func updateInputAccessory() {
+        let accessory = traitCollection.horizontalSizeClass == .regular ? nil : compactInputAccessory
+        guard inputAccessoryView !== accessory else { return }
+        inputAccessoryView = accessory
+        if isFirstResponder { reloadInputViews() }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else { return }
+        updateInputAccessory()
+        if traitRegistration == nil {
+            // The window can become wide or narrow while the note is open (Split View, Stage Manager, rotation).
+            traitRegistration = registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (view: MarkdownUITextView, _) in
+                view.updateInputAccessory()
+            }
+        }
     }
 
     override func adjustedContentInsetDidChange() {
@@ -328,16 +352,17 @@ private struct NoteTextView: UIViewControllerRepresentable {
             }
             tableViews = TableViewRegistry(container: textView, parentViewController: parentViewController)
             tableViews?.onCellFocusChanged = { [weak commands = session.commands] focused in
-                commands?.isEditingTableCell = focused
+                withAnimation { commands?.isEditingTableCell = focused }
             }
             codeCopyButtons = CodeCopyButtonRegistry(container: textView, parentViewController: parentViewController)
             session.onPreviewChanged = { [weak self] preview in
-                self?.connectTableViews(to: preview)
-                self?.codeCopyButtons?.connect(to: preview)
+                self?.connectPreview(preview)
             }
             textView.onFocusChange = { [weak self, weak textView] in
                 self?.tableViews?.isOuterEditorFocused = textView?.isFirstResponder == true
                 self?.tableViews?.scheduleUpdate()
+                // Animated, so the navigation bar makes room for Done and takes it away in one motion.
+                withAnimation { self?.session.commands?.isEditorFocused = textView?.isFirstResponder == true }
             }
             textView.onBackspaceAtStart = { [weak self] in
                 guard let self, let action = self.session.preview?.backspace(at: 0) else { return false }
@@ -354,11 +379,10 @@ private struct NoteTextView: UIViewControllerRepresentable {
             }
             textView.onPaste = { [weak self] files in self?.session.paste(files) ?? false }
             textView.onPasteProviders = { [weak self] providers in self?.attachItemProviders(providers, dropLocation: nil) ?? false }
-            textView.inputAccessoryView = MarkdownAccessoryView(
+            textView.compactInputAccessory = MarkdownAccessoryView(
                 commands: session.commands,
                 onCommand: { [weak self] in self?.perform($0) },
-                onAttach: { [weak self] in self?.session.commands?.attach(from: $0) },
-                onDismiss: { [weak textView] in textView?.endEditing(true) }
+                onAttach: { [weak self] in self?.session.commands?.attach(from: $0) }
             )
 
             // A tap on a checkbox toggles it. The recognizer only begins when the tap lands on a box,
@@ -390,6 +414,7 @@ private struct NoteTextView: UIViewControllerRepresentable {
                         self?.tableViews?.isEditable = editable
                     },
                     focus: { [weak parentViewController] in parentViewController?.focusTextView() },
+                    endEditing: { [weak textView] in textView?.endEditing(true) },
                     displayScale: { [weak textView] in
                         let scale = textView?.traitCollection.displayScale ?? 0
                         return scale > 0 ? scale : 2
@@ -397,8 +422,15 @@ private struct NoteTextView: UIViewControllerRepresentable {
                 ),
                 textLayoutManager: textView.textLayoutManager
             )
-            connectTableViews(to: session.preview)
-            codeCopyButtons?.connect(to: session.preview)
+            connectPreview(session.preview)
+        }
+
+        private func connectPreview(_ preview: LivePreviewController?) {
+            connectTableViews(to: preview)
+            codeCopyButtons?.connect(to: preview)
+            preview?.onNeedsDisplay = { [weak textView] in
+                textView?.setNeedsDisplay()
+            }
         }
 
         private func connectTableViews(to preview: LivePreviewController?) {
@@ -999,8 +1031,7 @@ private struct NoteTextView: NSViewRepresentable {
             }
             codeCopyButtons = CodeCopyButtonRegistry(container: textView)
             session.onPreviewChanged = { [weak self] preview in
-                self?.connectTableViews(to: preview)
-                self?.codeCopyButtons?.connect(to: preview)
+                self?.connectPreview(preview)
             }
             textView.onFocusChange = { [weak self, weak textView] in
                 let isFocused = textView != nil && textView?.window?.firstResponder === textView
@@ -1075,8 +1106,16 @@ private struct NoteTextView: NSViewRepresentable {
                 ),
                 textLayoutManager: textView.textLayoutManager
             )
-            connectTableViews(to: session.preview)
-            codeCopyButtons?.connect(to: session.preview)
+            connectPreview(session.preview)
+        }
+
+        private func connectPreview(_ preview: LivePreviewController?) {
+            connectTableViews(to: preview)
+            codeCopyButtons?.connect(to: preview)
+            preview?.onNeedsDisplay = { [weak textView] in
+                guard let textView else { return }
+                textView.setNeedsDisplay(textView.visibleRect)
+            }
         }
 
         private func connectTableViews(to preview: LivePreviewController?) {

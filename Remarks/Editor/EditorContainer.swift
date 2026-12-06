@@ -9,6 +9,7 @@ struct EditorContainer: View {
     var rendersMarkdown = true
     var onDelete: () -> Void = {}
     @Environment(\.modelContext) private var context
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var tagTarget: Note?
     @State private var exportRequest: NoteExportRequest?
     @State private var deleteForeverNoteID: UUID?
@@ -32,10 +33,30 @@ struct EditorContainer: View {
             #if os(macOS)
             // Just left of the note's `…` menu, inside the editor's own toolbar area, with the search field after it.
             FormattingToolbarContent(commands: commands, isEnabled: !isTrashed)
+            #else
+            // Where the window is wide enough for a navigation bar of buttons. One column wide, the keyboard bar has them.
+            if horizontalSizeClass == .regular {
+                FormattingToolbarContent(commands: commands, isEnabled: !isTrashed)
+            }
+            #endif
+            #if os(iOS)
+            // The Mac has ⌘Z and the Edit menu. Undo and redo sit by the note's menu, and Done, while the keyboard is up, ends
+            // the editing the same way at every width.
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Undo", systemImage: "arrow.uturn.backward") { commands.undo() }
+                    .disabled(!commands.isUndoEnabled)
+                Button("Redo", systemImage: "arrow.uturn.forward") { commands.redo() }
+                    .disabled(!commands.isRedoEnabled)
+            }
+            if commands.isEditing {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(role: .confirm) { commands.endEditing() }
+                }
+            }
             #endif
             if isTrashed {
                 ToolbarItem(placement: .primaryAction) {
-                    Button("Restore", systemImage: "arrow.uturn.backward", action: restore)
+                    Button("Restore", systemImage: "arrow.up.bin", action: restore)
                 }
             }
             ToolbarItem(placement: .primaryAction) {
@@ -56,6 +77,10 @@ struct EditorContainer: View {
                 .deleteForeverConfirmation(for: $deleteForeverNoteID) { _ in onDelete() }
             }
         }
+        #if os(iOS)
+        // On the iPad this gives the formatting buttons the middle of the navigation bar. It changes nothing one column wide.
+        .toolbarRole(.editor)
+        #endif
         .focusedSceneValue(\.editorCommands, commands)
         .attachmentPickers(for: note, commands: commands)
         .newTagPrompt(for: $tagTarget)

@@ -150,6 +150,7 @@ final class TableViewRegistry {
         updateScheduled = true
         Task { @MainActor [weak self] in
             self?.updateScheduled = false
+            self?.preview?.ensureViewportLayoutForOverlays()
             self?.update()
         }
     }

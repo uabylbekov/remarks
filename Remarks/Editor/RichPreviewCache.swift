@@ -18,11 +18,45 @@ final class RichPreviewCache {
         return value
     }
 
+    func reusableEntry(for key: RichPreviewRenderer.Key) -> (renderedWidth: Int, preview: RichPreviewRenderer.Preview)? {
+        if let exact = value(for: key) {
+            return (key.width, exact)
+        }
+        let candidates = order.filter { $0.contentAndStyle == key.contentAndStyle && values[$0] != nil }
+        guard !candidates.isEmpty else { return nil }
+
+        if let unconstrained = candidates.last(where: { candidate in
+            guard let preview = values[candidate] else { return false }
+            return preview.size.width <= CGFloat(candidate.width) - 8
+                && preview.size.width <= CGFloat(key.width) - 8
+        }), let preview = value(for: unconstrained) {
+            return (unconstrained.width, preview)
+        }
+
+        if let wider = candidates
+            .filter({ $0.width >= key.width })
+            .min(by: { $0.width < $1.width }),
+           let preview = value(for: wider) {
+            return (wider.width, preview)
+        }
+
+        return nil
+    }
+
+    func largestEntry(for style: RichPreviewRenderer.ContentStyle) -> RichPreviewRenderer.Preview? {
+        values
+            .compactMap { $0.key.contentAndStyle == style ? $0.value : nil }
+            .max(by: { $0.size.width < $1.size.width })
+    }
+
     func fallback(for key: RichPreviewRenderer.Key) -> RichPreviewRenderer.Preview? {
-        guard let match = order.filter({ $0.contentAndStyle == key.contentAndStyle })
-            .min(by: { abs($0.width - key.width) < abs($1.width - key.width) }),
-              let value = value(for: match) else { return nil }
-        return value.fitting(width: CGFloat(key.width))
+        if let reusable = reusableEntry(for: key) {
+            return reusable.preview.fitting(width: CGFloat(key.width))
+        }
+        let narrower = order
+            .filter { $0.contentAndStyle == key.contentAndStyle && $0.width < key.width && values[$0] != nil }
+            .max(by: { $0.width < $1.width })
+        return narrower.flatMap { value(for: $0) }?.fitting(width: CGFloat(key.width))
     }
 
     func insert(_ value: RichPreviewRenderer.Preview, for key: RichPreviewRenderer.Key) {

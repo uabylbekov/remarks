@@ -104,8 +104,10 @@ struct NoteRow: View {
                         .id(imageID)
                 }
             }
-            // Room above and below, so the text does not sit against the dividers.
+            #if os(macOS)
+            // Room above and below, so the text does not sit against the dividers. The iOS list's cells have their own.
             .padding(.vertical, 4)
+            #endif
             .accessibilityElement(children: .combine)
             .onAppear {
                 if let liveSnapshot { deletedFallback = liveSnapshot }

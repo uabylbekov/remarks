@@ -63,7 +63,8 @@ final class AttachmentCatalog {
     /// The longest side each cached image was made for.
     private var decodedPixels: [UUID: Int] = [:]
     /// Called on the main actor when a background thumbnail decode finishes, so the editor redraws the image.
-    var onImageDecoded: ((UUID) -> Void)?
+    /// `needsLayout` is false when an already-displayed image with known pixel metrics upgrades resolution in place.
+    var onImageDecoded: ((UUID, Bool) -> Void)?
     /// The longest side of the cached copy when the drawn size is not known. Enough for a wide text column on a Retina display.
     private static let thumbnailPixels = 1600
 
@@ -148,8 +149,8 @@ final class AttachmentCatalog {
         if entry.isImage, let columnWidth, columnWidth > 0, columnWidth < 100_000, entry.pixelSize.width > 0, entry.pixelSize.height > 0 {
             wanted = Self.thumbnailPixels(for: entry.pixelSize, columnWidth: columnWidth, scale: scale)
         }
-        // A few pixels either way is not worth decoding again. Document previews have one fixed size.
-        let isRightSize = !entry.isImage || (decodedPixels[id].map { abs($0 - wanted) <= max(8, $0 / 20) } ?? false)
+        // Keep an already-larger decoded thumbnail when shrinking, and ignore small width deltas. Document previews have one fixed size.
+        let isRightSize = !entry.isImage || (decodedPixels[id].map { $0 >= wanted || (wanted - $0) <= max(8, $0 / 20) } ?? false)
         if (cached == nil || !isRightSize), entry.hasData, !inFlight.contains(id), !failedIDs.contains(id) {
             scheduleDecode(for: id, maxPixels: wanted)
         }
@@ -192,10 +193,12 @@ final class AttachmentCatalog {
                 self.failedIDs.insert(id)
                 return
             }
+            let hadImage = self.images.object(forKey: id as NSUUID) != nil
+            let hasPixelMetrics = self.snapshot[id].map { $0.pixelSize.width > 0 && $0.pixelSize.height > 0 } ?? false
             let cost = decoded.width * decoded.height * 4
             self.images.setObject(decoded, forKey: id as NSUUID, cost: cost)
             self.decodedPixels[id] = maxPixels
-            self.onImageDecoded?(id)
+            self.onImageDecoded?(id, !(hadImage && hasPixelMetrics))
         }
     }
 
@@ -278,8 +281,8 @@ enum DocumentThumbnails {
 
 /// Draws an attachment line: the picture, or a file chip, over the line that holds its Markdown.
 ///
-/// The line's height is fixed by the paragraph style (see `LivePreviewController.styleAttachment`), so it never
-/// changes with the caret or with the data arriving. This fragment only paints into that space.
+/// The line's height is driven by `DynamicBoundsAttachment` (see `AttachmentElement`), so it scales synchronously with
+/// the container width and never shifts when the caret moves or when artwork upgrades in place.
 final class AttachmentFragment: NSTextLayoutFragment {
     weak var controller: LivePreviewController?
 
@@ -330,10 +333,10 @@ final class AttachmentFragment: NSTextLayoutFragment {
     static func displaySize(in area: CGSize, display: AttachmentDisplay?) -> CGSize {
         if let display, display.isImage {
             let sourceSize: CGSize
-            if let image = display.image {
-                sourceSize = CGSize(width: CGFloat(image.width), height: CGFloat(image.height))
-            } else if display.pixelSize.width > 0, display.pixelSize.height > 0 {
+            if display.pixelSize.width > 0, display.pixelSize.height > 0 {
                 sourceSize = display.pixelSize
+            } else if let image = display.image {
+                sourceSize = CGSize(width: CGFloat(image.width), height: CGFloat(image.height))
             } else {
                 sourceSize = .zero
             }
@@ -458,13 +461,58 @@ final class AttachmentFragment: NSTextLayoutFragment {
 
 // MARK: - Drawing helpers
 
+#if canImport(UIKit)
+typealias EditorImage = UIImage
+#else
+typealias EditorImage = NSImage
+#endif
+
+/// An `NSTextAttachment` whose bounds recompute synchronously from `textContainer.size.width`
+/// during TextKit 2 layout without invalidating paragraph attributes or tearing down fragments.
+@MainActor
+final class DynamicBoundsAttachment: NSTextAttachment {
+    private let boundsForContainer: (_ width: CGFloat, _ padding: CGFloat) -> CGRect
+    private var lastValidBounds: CGRect
+
+    init(
+        image: EditorImage? = nil,
+        initialBounds: CGRect,
+        boundsForContainer: @escaping (_ width: CGFloat, _ padding: CGFloat) -> CGRect
+    ) {
+        self.boundsForContainer = boundsForContainer
+        self.lastValidBounds = initialBounds
+        super.init(data: nil, ofType: nil)
+        self.image = image ?? AttachmentDrawing.blankImage
+        self.bounds = initialBounds
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    nonisolated override func attachmentBounds(
+        for attributes: [NSAttributedString.Key: Any],
+        location: any NSTextLocation,
+        textContainer: NSTextContainer?,
+        proposedLineFragment: CGRect,
+        position: CGPoint
+    ) -> CGRect {
+        MainActor.assumeIsolated {
+            guard let textContainer else { return lastValidBounds }
+            let width = textContainer.size.width
+            guard width.isFinite, width > 1, width < 100_000 else { return lastValidBounds }
+            let computed = boundsForContainer(width, textContainer.lineFragmentPadding)
+            lastValidBounds = computed
+            return computed
+        }
+    }
+}
+
 /// Draws SF Symbols and text into the text layout's `CGContext`, on both platforms.
 @MainActor
 enum AttachmentDrawing {
     #if canImport(UIKit)
-    private static let blankImage: UIImage = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }
+    fileprivate static let blankImage: UIImage = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }
     #else
-    private static let blankImage: NSImage = NSImage(size: CGSize(width: 1, height: 1))
+    fileprivate static let blankImage: NSImage = NSImage(size: CGSize(width: 1, height: 1))
     #endif
 
     /// A transparent native glyph reserves stable width for a custom-drawn preview element.
@@ -473,6 +521,16 @@ enum AttachmentDrawing {
         attachment.bounds = CGRect(origin: .zero, size: size)
         attachment.image = blankImage
         return attachment
+    }
+
+    /// A transparent native glyph whose bounds resize synchronously with `textContainer.size.width`.
+    static func placeholder(
+        size: CGSize,
+        boundsForSize: @escaping (_ containerWidth: CGFloat, _ linePadding: CGFloat) -> CGSize
+    ) -> NSTextAttachment {
+        DynamicBoundsAttachment(initialBounds: CGRect(origin: .zero, size: size)) { width, padding in
+            CGRect(origin: .zero, size: boundsForSize(width, padding))
+        }
     }
 
     /// Native monochrome symbols adapt to light and dark appearances, with no badge fill.

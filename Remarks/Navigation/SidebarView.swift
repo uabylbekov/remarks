@@ -39,6 +39,29 @@ struct SidebarView: View {
     /// Shows a note that was just created here. The window owns the selection.
     var openNote: (UUID) -> Void = { _ in }
     var onWillTrashFolder: (Folder) -> Void = { _ in }
+    /// Whether the bottom bar has New Note. The window decides: one column wide the sidebar is the first screen and
+    /// needs it, wider the note list beside it has the button. The sidebar's own size class is not the window's, so it
+    /// cannot tell.
+    var showsNewNote = true
+
+    init(
+        selection: Binding<NoteScope?>,
+        asksNewFolder: Binding<Bool>,
+        openNote: @escaping (UUID) -> Void = { _ in },
+        onWillTrashFolder: @escaping (Folder) -> Void = { _ in },
+        showsNewNote: Bool = true,
+        initiallyExpandedFolders: [UUID] = []
+    ) {
+        self._selection = selection
+        self.showsNewNote = showsNewNote
+        self._asksNewFolder = asksNewFolder
+        self.openNote = openNote
+        self.onWillTrashFolder = onWillTrashFolder
+        self._expandedFolderIDsStorage = SceneStorage(
+            wrappedValue: initiallyExpandedFolders.map(\.uuidString).sorted().joined(separator: ","),
+            "sidebar.expandedFolders"
+        )
+    }
 
     @Environment(\.modelContext) private var context
     @Query(filter: #Predicate<Folder> { $0.deletedAt == nil }, sort: \Folder.sortIndex)
@@ -56,7 +79,7 @@ struct SidebarView: View {
     @State private var errorMessage: String?
     @SceneStorage("sidebar.showsFolders") private var showsFoldersSection = true
     @SceneStorage("sidebar.showsTags") private var showsTagsSection = true
-    @SceneStorage("sidebar.expandedFolders") private var expandedFolderIDsStorage = ""
+    @SceneStorage private var expandedFolderIDsStorage: String
     #if os(iOS)
     @Query(filter: #Predicate<Note> { $0.deletedAt == nil && $0.title == "" })
     private var untitledNotes: [Note]
@@ -101,9 +124,7 @@ struct SidebarView: View {
 
                 Label("Unfiled", systemImage: "tray")
                     .badge(counts.unfiled)
-                    .dropDestination(for: NoteReference.self) { references, _ in
-                        _ = moveNotes(references, to: nil)
-                    }
+                    .noteDropTarget { moveNotes($0, to: nil) }
                     .tag(NoteScope.unfiled)
             }
 
@@ -127,7 +148,7 @@ struct SidebarView: View {
                             onRename: { askRename(tag) },
                             onDelete: deleteTag(withID:),
                             onDropNotes: { references in
-                                _ = tagNotes(references, with: tag)
+                                tagNotes(references, with: tag)
                             }
                         )
                     }
@@ -138,9 +159,7 @@ struct SidebarView: View {
                 Label("Recently Deleted", systemImage: "trash")
                     // A count of zero shows no badge.
                     .badge(deletedNoteCount)
-                    .dropDestination(for: NoteReference.self) { references, _ in
-                        _ = trashNotes(references)
-                    }
+                    .noteDropTarget { trashNotes($0) }
                     .tag(NoteScope.trash)
             }
         }
@@ -206,15 +225,18 @@ struct SidebarView: View {
                 EditButton()
                     .disabled(liveFolders.isEmpty)
             }
-            // As in Apple Notes: New Folder on the left of the bottom bar and a new note on the right. On the iPhone this
-            // is the first screen, so a note can be started without opening a list first.
+            // As in Apple Notes: New Folder on the left of the bottom bar and a new note on the right. One column wide, this
+            // is the first screen, so a note can be started without opening a list first. Wider, the list beside it has
+            // New Note, and a second one here would be a duplicate.
             ToolbarItem(placement: .bottomBar) {
                 Button("New Folder", systemImage: "folder.badge.plus") { asksNewFolder = true }
             }
             ToolbarSpacer(.flexible, placement: .bottomBar)
-            ToolbarItem(placement: .bottomBar) {
-                Button("New Note", systemImage: "square.and.pencil", action: addNote)
-                    .disabled(hasEmptyNote)
+            if showsNewNote {
+                ToolbarItem(placement: .bottomBar) {
+                    Button("New Note", systemImage: "square.and.pencil", action: addNote)
+                        .disabled(hasEmptyNote)
+                }
             }
         }
         #endif
@@ -270,7 +292,7 @@ struct SidebarView: View {
             },
             onDelete: deleteFolder(withID:),
             onDropNotes: { references in
-                _ = moveNotes(references, to: folder)
+                moveNotes(references, to: folder)
             }
         )
     }
@@ -456,13 +478,8 @@ struct SidebarView: View {
         switch selection {
         case .folder(let id):
             showsFoldersSection = true
-            var ancestor = folder(withID: id)?.parent
-            var visited: Set<UUID> = []
-            var toExpand: [UUID] = []
-            while let folder = ancestor, !folder.isDeleted, folder.modelContext != nil, visited.insert(folder.id).inserted {
-                toExpand.append(folder.id)
-                ancestor = folder.parent
-            }
+            // The open folder opens too, so its subfolders show under it beside the list of them in the note list.
+            let toExpand = folder(withID: id)?.idsToOpenInSidebar ?? []
             expandFolderIDs(toExpand)
         case .tag:
             showsTagsSection = true
@@ -528,7 +545,7 @@ private struct FolderRow: View {
     let onRename: () -> Void
     let onMoveToParent: (Folder?) -> Void
     let onDelete: (UUID) -> Void
-    let onDropNotes: ([NoteReference]) -> Void
+    let onDropNotes: ([NoteReference]) -> Bool
 
     @State private var folderToDelete: FolderDeletionTarget?
 
@@ -539,9 +556,8 @@ private struct FolderRow: View {
             } icon: {
                 Image(systemName: "folder")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(.rect)
             .badge(folder.activeNoteCount)
+            .noteDropTarget(onDrop: onDropNotes)
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 // Not `.destructive`: that makes the list remove the row at once, but the folder only goes after the
                 // confirmation. The row would shrink and come back, and the rows below would move with it.
@@ -560,9 +576,6 @@ private struct FolderRow: View {
                     onMoveToParent: onMoveToParent,
                     onDelete: confirmDelete
                 )
-            }
-            .dropDestination(for: NoteReference.self) { references, _ in
-                onDropNotes(references)
             }
             // On the row, not the list: the system anchors the popover to the view it is attached to.
             .folderDeleteConfirmation(target: $folderToDelete, onDelete: onDelete)
@@ -623,7 +636,7 @@ private struct TagRow: View {
     let tag: Tag
     let onRename: () -> Void
     let onDelete: (UUID) -> Void
-    let onDropNotes: ([NoteReference]) -> Void
+    let onDropNotes: ([NoteReference]) -> Bool
 
     @State private var tagToDelete: TagDeletionTarget?
 
@@ -634,9 +647,8 @@ private struct TagRow: View {
             } icon: {
                 Image(systemName: "tag")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(.rect)
             .badge(tag.activeNoteCount)
+            .noteDropTarget(onDrop: onDropNotes)
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 // Not `.destructive`: that makes the list remove the row at once, but the tag only goes after the
                 // confirmation. The row would shrink and come back, and the rows below would move with it.
@@ -648,9 +660,6 @@ private struct TagRow: View {
             }
             .contextMenu {
                 TagMenu(onRename: onRename, onDelete: confirmDelete)
-            }
-            .dropDestination(for: NoteReference.self) { references, _ in
-                onDropNotes(references)
             }
             // On the row, not the list: the system anchors the popover to the view it is attached to.
             .tagDeleteConfirmation(target: $tagToDelete, onDelete: onDelete)
@@ -664,7 +673,35 @@ private struct TagRow: View {
     }
 }
 
+private struct NoteDropTarget: ViewModifier {
+    let onDrop: ([NoteReference]) -> Bool
+    @State private var isTargeted = false
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        content
+            #if os(macOS)
+            .padding(.vertical, 4)
+            #endif
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(.rect)
+            .dropDestination(for: NoteReference.self) { references, _ in
+                onDrop(references)
+            } isTargeted: { targeted in
+                isTargeted = targeted
+            }
+            #if os(macOS)
+            .listRowInsets(.vertical, 0)
+            #endif
+            .listRowBackground(isTargeted ? Color.accentColor.opacity(contrast == .increased ? 0.30 : 0.18) : nil)
+    }
+}
+
 private extension View {
+    func noteDropTarget(onDrop: @escaping ([NoteReference]) -> Bool) -> some View {
+        modifier(NoteDropTarget(onDrop: onDrop))
+    }
+
     func folderDeleteConfirmation(
         target: Binding<FolderDeletionTarget?>,
         onDelete: @escaping (UUID) -> Void

@@ -9,6 +9,64 @@ private final class MemoryStorage: SettingsStorage {
 }
 
 struct AppearanceTests {
+    @Test("Synthwave is available with neon dark colors and readable light colors")
+    func synthwaveIsAvailable() {
+        let theme = CodeTheme.builtIn(id: "synthwave")
+        #expect(theme.id == "synthwave")
+        #expect(theme.style(for: .keyword)?.color.dark == RGB(hex: 0xFF7EDB))
+        #expect(theme.style(for: .string)?.color.dark == RGB(hex: 0x72F1B8))
+        for scope in SyntaxScope.allCases {
+            guard let style = theme.style(for: scope) else {
+                Issue.record("Missing Synthwave color for \(scope)")
+                continue
+            }
+            #expect(style.color.light.contrast(with: theme.background.light) >= 4.5)
+            #expect(style.color.dark.contrast(with: theme.background.dark) >= 4.5)
+        }
+    }
+
+    @Test("Synthwave sits on a deep purple surface in Dark Mode so neon glow stands out")
+    func synthwaveDarkSurfaceIsDeepPurple() {
+        let dark = CodeTheme.synthwave.background.dark
+        #expect(dark.blue > dark.red && dark.red > dark.green)
+        // Lifted enough off pure black that the card is distinguishable from the editor, yet dark enough for glow to pop.
+        #expect(dark.contrast(with: RGB(hex: 0x000000)) >= 1.35)
+        #expect(dark.contrast(with: RGB(hex: 0x000000)) <= 1.6)
+    }
+
+    @Test("Monokai's dark surface is darker than the classic #272822 yet still stands out from the black iPhone editor and the #1E1E1E Mac editor")
+    func monokaiDarkSurfaceIsDarkerButVisible() {
+        let dark = CodeTheme.monokai.background.dark
+        let black = RGB(hex: 0x000000)
+        let macEditor = RGB(hex: 0x1E1E1E)
+        #expect(dark.contrast(with: black) < RGB(hex: 0x272822).contrast(with: black))
+        #expect(dark.contrast(with: black) >= 1.1)
+        #expect(dark.contrast(with: macEditor) >= 1.1)
+        // Keeps Monokai's warm olive tint rather than turning neutral gray.
+        #expect(dark.green >= dark.red && dark.red > dark.blue)
+    }
+
+    @Test("A list bullet takes the accent color only when it has at least 3:1 contrast against the editor background")
+    func bulletTintFollowsContrast() {
+        let white = RGB(hex: 0xFFFFFF)
+        let black = RGB(hex: 0x000000)
+        // The default system blue clears 3:1 on both backgrounds (about 4.0:1 on white).
+        #expect(ListMarkerTint.bullet(accent: RGB(hex: 0x007AFF), background: white, increaseContrast: false) == .accent)
+        #expect(ListMarkerTint.bullet(accent: RGB(hex: 0x0A84FF), background: black, increaseContrast: false) == .accent)
+        // A light accent such as yellow is invisible on white, so the bullet keeps the secondary color there but not on black.
+        #expect(ListMarkerTint.bullet(accent: RGB(hex: 0xFFCC00), background: white, increaseContrast: false) == .secondary)
+        #expect(ListMarkerTint.bullet(accent: RGB(hex: 0xFFCC00), background: black, increaseContrast: false) == .accent)
+        // A dark accent is invisible on a dark background.
+        #expect(ListMarkerTint.bullet(accent: RGB(hex: 0x1C3A6E), background: black, increaseContrast: false) == .secondary)
+    }
+
+    @Test("With Increase Contrast a list bullet uses the primary text color instead of the accent")
+    func bulletTintUsesPrimaryWithIncreaseContrast() {
+        let white = RGB(hex: 0xFFFFFF)
+        #expect(ListMarkerTint.bullet(accent: RGB(hex: 0x007AFF), background: white, increaseContrast: true) == .primary)
+        #expect(ListMarkerTint.bullet(accent: RGB(hex: 0xFFCC00), background: white, increaseContrast: true) == .primary)
+    }
+
     @Test func settingsRoundTripThroughJSON() throws {
         var settings = AppearanceSettings()
         settings.textFont = .custom(postScriptName: "Georgia", family: "Georgia")

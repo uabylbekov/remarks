@@ -33,6 +33,7 @@ Virtual items (All Notes, Unfiled, Recently Deleted) are queries, not stored dat
 - Row: title, a one-line snippet (or the matching text while searching), a pin mark, and the date.
 - While searching, results are ranked: title matches first, then body and tag matches, each by date modified. Pinning does not reorder search results.
 - Swipe: pin and unpin (leading edge), delete (trailing edge). In Recently Deleted: restore and delete forever.
+- Permanent deletion animates the confirmed removal, including Empty Recently Deleted, and disables that motion when Reduce Motion is enabled. Opening or cancelling the confirmation never removes the row. The Mac list retains its existing animation suppression for grouped-row layout stability.
 - Context menu (touch and pointer): Pin, Move to a folder (including Unfiled), Tags, Delete.
 - Empty states for no notes, no results, and an empty Recently Deleted.
 - **New notes are drafts.** A note you have just created and not typed into is a draft. Leaving it while it is still empty (opening another note or place, going back on iPhone, or trashing its folder) deletes it outright, and it never goes to Recently Deleted. Once it has any content it is an ordinary note. A draft is created in the place the window is showing, except that New Note from Recently Deleted opens All Notes, because Recently Deleted cannot show a new note. Moving to the place the draft was created in never counts as leaving it (`DraftNote` in `RemarksCore`).
@@ -41,7 +42,12 @@ Virtual items (All Notes, Unfiled, Recently Deleted) are queries, not stored dat
 
 - Create (top level or inside a folder), rename, delete, and move notes into folders.
 - Deleting a folder moves it and its subtree and notes to Recently Deleted together, and restoring undoes exactly that (Spec 01).
+- **Opening a folder that has subfolders lists them, where the sidebar tree is not beside the list.** At compact width (iPhone, a narrow iPad window; the window's size class, read in `ContentView`, because a column's own size class is not the window's: the iPad's sidebar and list columns report compact) the note list shows a **Folders** section above the notes: one row per subfolder (not in the trash), in manual order, with its note count. Choosing a row pushes that folder onto the content column's `NavigationStack`, so Back returns to the parent folder's list and only the last Back reaches the sidebar; swipe-back does the same. The section is hidden while searching, and a folder with only subfolders shows just that section instead of "No Notes" (`SubfolderListing`). At regular width (Mac, iPad) the note list has no Folders section: the sidebar tree already shows the subfolders. Selecting a folder also opens it in the sidebar, with its ancestors, so its subfolders show under it (`Folder.idsToOpenInSidebar`). The sidebar's bottom bar has New Folder, and New Note only at compact width, where the sidebar is the first screen; wider, the note list beside it has New Note and a second button would duplicate it. On iOS search results are one section headed with the number of matches ("5 notes"), which also spaces the card below the search scopes, and rows take the list's own cell padding (the Mac rows keep a little of their own). On iOS the note list is an inset grouped list (rounded cards, like the sidebar), so a list pushed onto the stack looks the same as the one that opened the folder. The lists on the stack share the open note, and only the one on top closes it when the note is not in that list.
 - Folders can be reordered among their siblings by drag, and moved to another parent (or to the top level) with "Move to". A note can be dragged onto a folder. New folders append after their siblings.
+
+Subfolder rows use a system button to append once to the content column's folder path and are excluded from the list's note selection. A folder UUID must never become the selected note. Note rows continue using selection-driven navigation to the detail column. This separates local folder pushes from split-view selection without changing the adaptive three-column structure.
+
+The window owns the root and pushed folder path together (`FolderNavigation` in `RemarksCore`). Scene storage follows the visible destination, while the sidebar selects the column root: changing split-view selection during a compact push would reset the embedded stack. Compact Push and Back change the visible destination without replacing the root. When an iPad window widens, the visible folder becomes the column root and sidebar selection, and compact folder history is cleared; the sidebar tree supplies folder navigation at regular width. Choosing a place in the sidebar replaces the root and clears the path. At regular width, restoration opens the saved visible folder and keeps a selected note that belongs to it; compact launch continues to start at the sidebar.
 
 ### Tags
 
@@ -52,7 +58,7 @@ Virtual items (All Notes, Unfiled, Recently Deleted) are queries, not stored dat
 
 ### Search
 
-- A search field above the note list.
+- On iPhone and iPad, a system search field below the navigation title, visible above the note list without pulling to reveal it. Search does not insert an item into the bottom toolbar; that bar keeps the note creation action. Mac keeps its standard toolbar search field.
 - Every word typed must match somewhere in the note's title, body, or tag names (all words, any order).
 - A scope switch under the field: **All Notes** (default) or **Here** (the selected folder or tag).
 - Recently Deleted is searched only when it is the selected sidebar item.

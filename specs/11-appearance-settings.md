@@ -53,6 +53,8 @@ Users choose how notes look: the **text font**, the **code font**, and a **code 
 | F6 | Line spacing option for text and code |
 | F7 | A live preview in settings that uses a real sample note |
 
+The preview row uses the editor's platform-specific system background, including its row insets, rather than the grouped Settings surface. Code blocks retain the selected theme's background within that canvas in both light and dark appearance.
+
 ### Code themes
 
 | ID | Requirement |
@@ -103,3 +105,15 @@ Users choose how notes look: the **text font**, the **code font**, and a **code 
 - Spike 01 (editor): runtime font change behavior.
 - Spike 02 (highlighter): token kinds the engine can produce, which define the theme schema.
 - Spec 03 (editor session), Spec 05 (code blocks), Spec 09 (whether some themes are part of the paid unlock).
+
+## Synthwave
+
+Synthwave is an additional opt-in code theme with neon pink, mint, cyan, violet, and yellow syntax in Dark Mode and deeper, readable counterparts in Light Mode. Its code surface is a deep purple in Dark Mode (`#2B2140`) so the neon glow has a dark, saturated backdrop to stand out against. It is lifted off pure black, so the block stays distinguishable from the editor. Light Mode keeps a neutral raised surface (`#F2F2F7`) with a subtle glow using the light token colors. The shared code surface also applies to inline code and incomplete table cards. Existing themes and the default selection stay unchanged.
+
+Every highlighted token in fenced code blocks except comments (keywords, strings, functions, types, numbers, and so on) receives a centered, 4 pt native text shadow: 70% opacity with dark token colors in Dark Mode, and 25% opacity with light token colors in Light Mode. Increase Contrast suppresses the glow in both appearances. One shadow per token scope is shared across all tokens (built once per appearance revision), because a shadow per token made coloring a large block take seconds. It is static, display-only styling; note text, copying, export, selection, and undo remain unchanged. The settings preview renders the same token glow with SwiftUI TextRenderer; the native editor uses attributed-text shadows. The theme name remains “Synthwave” in every supported language.
+
+Theme swatch labels keep the same font weight when selected and unselected, so selecting a theme never changes the row's dimensions or triggers its adaptive layout. Selection remains visible through the swatch border and text color and is exposed to VoiceOver.
+
+## Monokai
+
+Monokai's Dark Mode code surface is `#121310`, darker than the original `#272822`. The token colors and the Light Mode surface (`#FAFAF5`) are unchanged. The surface is not pure black: it keeps at least 1.1:1 contrast against both the black iPhone editor background and the Mac editor's `#1E1E1E`, so the code card stays visible on every platform, and it keeps Monokai's olive tint. Making it darker than this would hide the card against the editor.

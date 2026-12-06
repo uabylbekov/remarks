@@ -25,7 +25,7 @@ struct AppearanceSettingsSections: View {
 
         Section("Preview") {
             AppearancePreview(revision: model.revision)
-                .listRowBackground(Color.clear)
+                .listRowBackground(Color(EditorTheme.editorBackground))
         }
 
         Section {
@@ -153,6 +153,9 @@ struct AppearancePreview: View {
     /// Not read directly: `EditorTheme` caches its fonts and colors by this number, which changes with every setting and
     /// with the system text size. Passing it in redraws the preview exactly when the theme has new values.
     let revision: Int
+    var glowEnabled = true
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private static let sample = """
     func note(id: Int) -> String {
@@ -166,11 +169,13 @@ struct AppearancePreview: View {
             Text(headingSample)
             Text("Pick up fresh bread, olive oil, and anything else that looks good at the market.")
                 .font(Font(EditorTheme.proseFont as CTFont))
-                .lineSpacing(EditorTheme.bodyParagraphStyle.lineSpacing)
+                .lineSpacing(EditorTheme.proseLineSpacing)
             VStack(alignment: .leading, spacing: 0) {
                 Text(openingFence)
                     .padding(.bottom, LivePreviewController.fenceGap)
-                Text(codeSample)
+                codeSample
+                    .font(Font(EditorTheme.codeFont as CTFont))
+                    .foregroundStyle(Color(EditorTheme.codeTextColor))
                     .lineSpacing(EditorTheme.codeLineSpacing)
                 Text(verbatim: "```")
                     .font(fenceFont)
@@ -209,19 +214,58 @@ struct AppearancePreview: View {
         return combined
     }
 
-    private var codeSample: AttributedString {
-        var text = AttributedString(Self.sample)
-        text.font = Font(EditorTheme.codeFont as CTFont)
-        text.foregroundColor = Color(EditorTheme.codeTextColor)
+    @ViewBuilder
+    private var codeSample: some View {
         let source = Self.sample as NSString
-        if let engine = SyntaxGrammars.engine(forLanguage: "swift") {
-            for token in engine.tokens(in: Self.sample, range: NSRange(location: 0, length: source.length)) {
-                if let range = Range(token.range, in: text) {
-                    text[range].foregroundColor = Color(EditorTheme.color(for: token.scope))
+        let tokens = SyntaxGrammars.engine(forLanguage: "swift")?
+            .tokens(in: Self.sample, range: NSRange(location: 0, length: source.length)) ?? []
+        let glowScopes = Set(tokens.map(\.scope).filter { EditorTheme.glows($0) })
+            .sorted { $0.rawValue < $1.rawValue }
+        let isGlowActive = glowEnabled && EditorTheme.glowVisible(
+            isDark: colorScheme == .dark,
+            increaseContrast: colorSchemeContrast == .increased || EditorTheme.increaseContrast
+        )
+        ZStack(alignment: .topLeading) {
+            if isGlowActive {
+                let opacity = EditorTheme.glowOpacity(isDark: colorScheme == .dark)
+                ForEach(glowScopes, id: \.self) { scope in
+                    Text(attributedSample(tokens: tokens, matchingScope: scope))
+                        .textRenderer(ScopeGlowRenderer(color: Color(EditorTheme.color(for: scope)).opacity(opacity)))
+                        .accessibilityHidden(true)
                 }
+            }
+            Text(attributedSample(tokens: tokens, matchingScope: nil))
+        }
+    }
+
+    private func attributedSample(tokens: [SyntaxToken], matchingScope: SyntaxScope?) -> AttributedString {
+        var text = AttributedString(Self.sample)
+        if matchingScope != nil {
+            text.foregroundColor = .clear
+        }
+        for token in tokens where matchingScope == nil || token.scope == matchingScope {
+            if let stringRange = Range(token.range, in: Self.sample),
+               let range = Range(stringRange, in: text) {
+                text[range].foregroundColor = Color(EditorTheme.color(for: token.scope))
             }
         }
         return text
+    }
+
+}
+
+/// SwiftUI Text does not render NSShadow attributes from the native editor's display paragraphs.
+private struct ScopeGlowRenderer: TextRenderer {
+    let color: Color
+
+    func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+        var drawing = context
+        drawing.addFilter(.shadow(color: color, radius: 4))
+        for line in layout {
+            for run in line {
+                drawing.draw(run)
+            }
+        }
     }
 }
 
@@ -297,7 +341,7 @@ private struct SliderRow<ValueLabel: View>: View {
 // MARK: - Theme swatches
 
 /// The code themes as small samples of their own colors, so a theme is chosen by looking at it.
-private struct ThemeSwatches: View {
+struct ThemeSwatches: View {
     @Binding var selection: String
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -305,23 +349,30 @@ private struct ThemeSwatches: View {
     var body: some View {
         Group {
             if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Theme")
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 12)], alignment: .leading, spacing: 12) {
-                        swatchButtons
-                    }
-                }
+                stackedSwatches
             } else {
-                LabeledContent("Theme") {
-                    HStack(spacing: 12) {
-                        swatchButtons
+                ViewThatFits(in: .horizontal) {
+                    LabeledContent("Theme") {
+                        HStack(spacing: 12) {
+                            swatchButtons
+                        }
                     }
+                    stackedSwatches
                 }
             }
         }
         .accessibilityRepresentation {
             Picker("Theme", selection: $selection) {
                 ForEach(CodeTheme.builtIn) { Text(displayName(for: $0)).tag($0.id) }
+            }
+        }
+    }
+
+    private var stackedSwatches: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Theme")
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 12)], alignment: .leading, spacing: 12) {
+                swatchButtons
             }
         }
     }
@@ -340,7 +391,11 @@ private struct ThemeSwatches: View {
     }
 
     private func displayName(for theme: CodeTheme) -> String {
-        theme.id == CodeTheme.standard.id ? String(localized: "Standard") : theme.name
+        switch theme.id {
+        case CodeTheme.standard.id: String(localized: "Standard")
+        case CodeTheme.synthwave.id: String(localized: "Synthwave", comment: "Name of the Synthwave code color theme. Keep the name unchanged.")
+        default: theme.name
+        }
     }
 
     /// The same dynamic colors the editor uses, so a swatch follows light and dark like the code block does.
@@ -378,7 +433,7 @@ private struct ThemeSwatches: View {
             }
             Text(displayName(for: theme))
                 .font(.caption2)
-                .fontWeight(isSelected ? .semibold : .regular)
+                .fontWeight(.regular)
                 .foregroundStyle(isSelected ? .primary : .secondary)
         }
     }

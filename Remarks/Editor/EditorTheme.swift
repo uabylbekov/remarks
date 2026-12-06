@@ -23,12 +23,16 @@ enum EditorTheme {
         let codeFont: EditorFont
         let fenceFont: EditorFont
         let bodyParagraphStyle: NSParagraphStyle
+        let proseLineSpacing: CGFloat
         let codeLineSpacing: CGFloat
+        let lineHeight: CGFloat
         let headingFonts: [EditorFont]
         let codeBackground: EditorColor
         let codeTextColor: EditorColor
         let scopeColors: [SyntaxScope: EditorColor]
         let scopeFonts: [SyntaxScope: EditorFont]
+        /// One shared shadow per glowing scope. A shadow per token made coloring a large block slow (see `glow(for:)`).
+        let scopeGlows: [SyntaxScope: NSShadow]
     }
 
     private static var cached: Cache?
@@ -58,14 +62,22 @@ enum EditorTheme {
         let code = codeFont(size: proseSize * 0.92, settings: settings)
         let fence = codeFont(size: code.pointSize * 0.8, settings: settings)
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = proseSize * settings.lineSpacing
+        // Use `lineHeightMultiple` instead of `lineSpacing`: TextKit 2 adds `lineSpacing` only below filled lines
+        // and expands/shifts empty-line carets, causing the caret to jump vertically when typing the first character.
+        style.lineHeightMultiple = settings.lineHeight
+        let proseLineHeight = prose.ascender - prose.descender + prose.leading
+        let codeLineHeight = code.ascender - code.descender + code.leading
         let scales: [CGFloat] = [1.7, 1.45, 1.25, 1.1, 1.0, 1.0]
         let headings = scales.map { traited(font(for: settings.textFont, size: proseSize * $0), bold: true) }
         let codeBg = color(settings.codeTheme.background)
         let codeText = color(settings.codeTheme.text)
         var scopes: [SyntaxScope: EditorColor] = [:]
         var scopeFonts: [SyntaxScope: EditorFont] = [:]
+        var scopeGlows: [SyntaxScope: NSShadow] = [:]
         for scope in SyntaxScope.allCases {
+            if glows(scope, in: settings) {
+                scopeGlows[scope] = makeGlow(color: settings.codeTheme.style(for: scope)?.color ?? settings.codeTheme.text)
+            }
             if let tokenStyle = settings.codeTheme.style(for: scope) {
                 scopes[scope] = color(tokenStyle.color)
                 if tokenStyle.bold || tokenStyle.italic {
@@ -82,12 +94,15 @@ enum EditorTheme {
             codeFont: code,
             fenceFont: fence,
             bodyParagraphStyle: style.copy() as? NSParagraphStyle ?? style,
-            codeLineSpacing: code.pointSize * settings.lineSpacing,
+            proseLineSpacing: proseLineHeight * settings.lineSpacing,
+            codeLineSpacing: codeLineHeight * settings.lineSpacing,
+            lineHeight: settings.lineHeight,
             headingFonts: headings,
             codeBackground: codeBg,
             codeTextColor: codeText,
             scopeColors: scopes,
-            scopeFonts: scopeFonts
+            scopeFonts: scopeFonts,
+            scopeGlows: scopeGlows
         )
         cached = next
         return next
@@ -170,11 +185,17 @@ enum EditorTheme {
         #endif
     }
 
-    /// The paragraph style for ordinary text: the line spacing setting, as a fraction of the font size. Lines that the
-    /// live preview styles itself (code, tables, attachments) set their own.
+    /// The paragraph style for ordinary text: applies the line height multiplier uniformly to empty and filled lines.
+    /// Lines that the live preview styles itself (code, tables, attachments) set their own.
     static var bodyParagraphStyle: NSParagraphStyle { current.bodyParagraphStyle }
 
-    /// The line spacing setting for code, as a fraction of the code font size, like `bodyParagraphStyle` does for text.
+    /// Line height multiplier from appearance settings (`1.0` to `2.0`).
+    static var lineHeight: CGFloat { current.lineHeight }
+
+    /// Extra vertical spacing between lines for SwiftUI `Text` previews matching `bodyParagraphStyle`.
+    static var proseLineSpacing: CGFloat { current.proseLineSpacing }
+
+    /// Extra vertical spacing between code lines for SwiftUI `Text` previews matching `lineHeight`.
     static var codeLineSpacing: CGFloat { current.codeLineSpacing }
 
     /// Heading level 1 to 6. Levels 5 and 6 stay at body size.
@@ -285,6 +306,51 @@ enum EditorTheme {
         #endif
     }
 
+    /// The color of a bullet mark: the accent color when it stands out enough against the editor background, otherwise the
+    /// dim color, and the primary text color under Increase Contrast (the rule is `ListMarkerTint`). Dynamic, so it follows
+    /// light and dark appearance and a changed system accent without restyling the note.
+    static let listMarkerColor: EditorColor = {
+        #if canImport(UIKit)
+        UIColor { traits in
+            let accent = accentColor.resolvedColor(with: traits)
+            let background = editorBackground.resolvedColor(with: traits)
+            switch ListMarkerTint.bullet(accent: rgb(of: accent), background: rgb(of: background),
+                                         increaseContrast: traits.accessibilityContrast == .high) {
+            case .accent: return accent
+            case .secondary: return dimColor.resolvedColor(with: traits)
+            case .primary: return baseColor.resolvedColor(with: traits)
+            }
+        }
+        #else
+        NSColor(name: nil) { appearance in
+            var result = NSColor.secondaryLabelColor
+            appearance.performAsCurrentDrawingAppearance {
+                // Concrete colors, resolved for this appearance, so nothing downstream resolves them a second time.
+                let accent = accentColor.usingColorSpace(.sRGB) ?? accentColor
+                let background = editorBackground.usingColorSpace(.sRGB) ?? editorBackground
+                switch ListMarkerTint.bullet(accent: rgb(of: accent), background: rgb(of: background),
+                                             increaseContrast: increaseContrast) {
+                case .accent: result = accent
+                case .secondary: result = dimColor.usingColorSpace(.sRGB) ?? dimColor
+                case .primary: result = baseColor.usingColorSpace(.sRGB) ?? baseColor
+                }
+            }
+            return result
+        }
+        #endif
+    }()
+
+    private static func rgb(of color: EditorColor) -> RGB {
+        #if canImport(UIKit)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return RGB(red: Double(r), green: Double(g), blue: Double(b))
+        #else
+        let srgb = color.usingColorSpace(.sRGB) ?? color
+        return RGB(red: Double(srgb.redComponent), green: Double(srgb.greenComponent), blue: Double(srgb.blueComponent))
+        #endif
+    }
+
     /// Hairline border and divider color that strengthens under Increase Contrast.
     static var separatorColor: EditorColor {
         if increaseContrast { return baseColor.withAlphaComponent(0.5) }
@@ -323,6 +389,54 @@ enum EditorTheme {
 
     static func color(for scope: SyntaxScope) -> EditorColor {
         current.scopeColors[scope] ?? current.codeTextColor
+    }
+
+    /// Whether the active theme glows tokens of this scope. Comments stay quiet so code reads against them.
+    static func glows(_ scope: SyntaxScope) -> Bool {
+        glows(scope, in: settings)
+    }
+
+    private static func glows(_ scope: SyntaxScope, in settings: AppearanceSettings) -> Bool {
+        settings.codeTheme.id == CodeTheme.synthwave.id && scope != .comment
+    }
+
+    /// The one rule for when glow is drawn, shared by the editor's shadow and the settings preview.
+    static func glowVisible(isDark: Bool, increaseContrast: Bool) -> Bool {
+        !increaseContrast
+    }
+
+    /// Native attributed-text shadows keep the neon effect in display paragraphs, away from stored Markdown.
+    ///
+    /// The shadow is shared per scope and appearance revision, not built per token. Measured with 3,200 tokens: a shadow per
+    /// token took about 3 s to apply (it grew faster than linearly, because every run held a distinct object), and a shared
+    /// one 3 ms.
+    static func glow(for scope: SyntaxScope, increaseContrast: Bool? = nil) -> NSShadow? {
+        guard !(increaseContrast ?? Self.increaseContrast) else { return nil }
+        return current.scopeGlows[scope]
+    }
+
+    static func glowOpacity(isDark: Bool) -> Double {
+        isDark ? 0.7 : 0.25
+    }
+
+    private static func makeGlow(color: ThemeColor) -> NSShadow {
+        let light = EditorColor(red: color.light.red, green: color.light.green, blue: color.light.blue, alpha: glowOpacity(isDark: false))
+        let dark = EditorColor(red: color.dark.red, green: color.dark.green, blue: color.dark.blue, alpha: glowOpacity(isDark: true))
+        let shadow = NSShadow()
+        shadow.shadowOffset = .zero
+        shadow.shadowBlurRadius = 4
+        #if canImport(UIKit)
+        shadow.shadowColor = UIColor { traits in
+            guard traits.accessibilityContrast != .high else { return .clear }
+            return traits.userInterfaceStyle == .dark ? dark : light
+        }
+        #else
+        shadow.shadowColor = NSColor(name: nil) { appearance in
+            guard !Self.increaseContrast else { return .clear }
+            return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        }
+        #endif
+        return shadow
     }
 
     /// Bold/italic code font variant for syntax scopes whose theme style sets font traits, or nil for regular code font.

@@ -95,6 +95,8 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
     var onTablesChanged: (() -> Void)?
     /// Called after styling or layout invalidation changes, so code block copy buttons can be updated.
     var onCodeBlocksChanged: (() -> Void)?
+    /// Called when cached attachment artwork upgrades in place without changing layout metrics.
+    var onNeedsDisplay: (() -> Void)?
     /// Writes a change to the text the way typing does, so undo, saving and history all see it.
     var applyTableEdit: ((TextEdit) -> Void)?
     /// Puts the caret in the text view, which also takes the keyboard back from a table.
@@ -126,6 +128,10 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         contentStorage.textStorage?.delegate = self
     }
 
+    deinit {
+        widthRefreshTask?.cancel()
+    }
+
     /// Disconnects all TextKit delegates and clears caches when switching to source mode or tearing down the editor.
     func detach() {
         richRenderer.release(requester: richRequester)
@@ -138,6 +144,9 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         tableModels.removeAll()
         onTablesChanged = nil
         onCodeBlocksChanged = nil
+        onNeedsDisplay = nil
+        widthRefreshTask?.cancel()
+        widthRefreshTask = nil
         applyTableEdit = nil
         placeCaret = nil
         onEnterTable = nil
@@ -356,6 +365,8 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
     /// Call after text is replaced programmatically (a different note, or a sync update), or when settings change.
     func reload() {
         richRenderer.release(requester: richRequester)
+        widthRefreshTask?.cancel()
+        widthRefreshTask = nil
         guard let storage = contentStorage?.textStorage else { return }
         version &+= 1
         // A note loaded or styled again is not an edit the caret has to catch up with.
@@ -638,8 +649,8 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
         }
         if let item = richItems.first(where: { !$0.isInline && NSLocationInRange(range.location, $0.range) }),
            !richIsEditing(item, selection: selection),
-           let preview = richPreview(for: item) {
-            styleRichBlock(paragraph, first: range.location == item.range.location, preview: preview)
+           let resolved = richPreview(for: item) {
+            styleRichBlock(paragraph, first: range.location == item.range.location, preview: resolved.preview, natural: resolved.natural)
             return NSTextParagraph(attributedString: paragraph)
         }
         let line = ElementLine(range: range, block: block, selection: localSelection)
@@ -652,10 +663,9 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
                 styled = true
                 continue
             }
-            let font = (paragraph.attribute(.font, at: local.location, effectiveRange: nil) as? EditorFont) ?? EditorTheme.proseFont
-            guard let preview = richPreview(for: item, fontSize: font.pointSize) else { continue }
+            guard let resolved = richPreview(for: item, fontSize: richFontSize(for: item)) else { continue }
             InlineStyler.collapse(paragraph, range: local)
-            addRichAttachment(paragraph, at: local.location, preview: preview)
+            addRichAttachment(paragraph, at: local.location, preview: resolved.preview, natural: resolved.natural)
             styled = true
         }
         return (styled || didNormalizeBase) ? NSTextParagraph(attributedString: paragraph) : nil
@@ -669,36 +679,67 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
                 && !Self.isNewline((parsedText as NSString).character(at: NSMaxRange(item.range) - 1)))
     }
 
-    private func richPreview(for item: RichMarkdown, fontSize: CGFloat? = nil) -> RichPreviewRenderer.Preview? {
-        richRenderer.preview(for: item, width: textContainerWidth - 2 * linePadding, dark: colorScheme == .dark, fontSize: fontSize, requester: richRequester) { [weak self] in
-            guard let self else { return }
-            self.invalidate(self.richItems.filter { $0.kind == item.kind && $0.content == item.content }
-                .map { (self.parsedText as NSString).lineRange(for: $0.range) })
+    private func richFontSize(for item: RichMarkdown) -> CGFloat? {
+        guard item.isInline, let block = document.block(at: item.range.location) else { return nil }
+        if case .heading(let level, _) = block.kind {
+            return EditorTheme.headingFont(level: level).pointSize
         }
+        return EditorTheme.proseFont.pointSize
+    }
+
+    private func invalidateRichItems(kind: RichMarkdown.Kind, content: String) {
+        let ranges = richItems
+            .filter { $0.kind == kind && $0.content == content }
+            .map { (parsedText as NSString).lineRange(for: $0.range) }
+        if !ranges.isEmpty { invalidate(ranges) }
+    }
+
+    private func richPreview(for item: RichMarkdown, fontSize: CGFloat? = nil) -> (preview: RichPreviewRenderer.Preview, natural: RichPreviewRenderer.Preview)? {
+        let width = textContainerWidth - 2 * linePadding
+        let dark = colorScheme == .dark
+        if let hit = richRenderer.reusablePreview(for: item, width: width, dark: dark, fontSize: fontSize, requester: richRequester) {
+            return hit
+        }
+        guard let preview = richRenderer.preview(for: item, width: width, dark: dark, fontSize: fontSize, requester: richRequester, completion: { [weak self] in
+            self?.invalidateRichItems(kind: item.kind, content: item.content)
+        }) else { return nil }
+        let natural = richRenderer.cachedNaturalPreview(for: item, dark: dark, fontSize: fontSize) ?? preview
+        return (preview, natural)
     }
 
     private func addRichAttachment(_ paragraph: NSMutableAttributedString, at location: Int,
-                                   preview: RichPreviewRenderer.Preview) {
+                                   preview: RichPreviewRenderer.Preview,
+                                   natural: RichPreviewRenderer.Preview) {
         let anchor = NSRange(location: location, length: 1)
         paragraph.replaceCharacters(in: anchor, with: "\u{FFFC}")
-        let attachment = NSTextAttachment()
-        attachment.image = preview.image
-        attachment.bounds = CGRect(x: 0, y: preview.baseline - preview.size.height, width: preview.size.width, height: preview.size.height)
+        let initialBounds = CGRect(x: 0, y: preview.baseline - preview.size.height, width: preview.size.width, height: preview.size.height)
+        let naturalSize = natural.size
+        let naturalBaseline = natural.baseline
+        let attachment = DynamicBoundsAttachment(image: preview.image, initialBounds: initialBounds) { width, padding in
+            let available = width - 2 * padding
+            guard available > 20, naturalSize.width > 0 else { return initialBounds }
+            let scale = min(1, available / naturalSize.width)
+            let fittedWidth = min(available, naturalSize.width)
+            let fittedHeight = naturalSize.height * scale
+            let fittedBaseline = naturalBaseline * scale
+            return CGRect(x: 0, y: fittedBaseline - fittedHeight, width: fittedWidth, height: fittedHeight)
+        }
         paragraph.addAttribute(.attachment, value: attachment, range: anchor)
     }
 
     private func styleRichBlock(_ paragraph: NSMutableAttributedString, first: Bool,
-                                preview: RichPreviewRenderer.Preview) {
+                                preview: RichPreviewRenderer.Preview,
+                                natural: RichPreviewRenderer.Preview) {
         let full = NSRange(location: 0, length: paragraph.length)
         let style = NSMutableParagraphStyle()
-        style.minimumLineHeight = first ? preview.size.height : 0.01
-        style.maximumLineHeight = style.minimumLineHeight
+        style.minimumLineHeight = first ? 0 : 0.01
+        style.maximumLineHeight = first ? 0 : 0.01
         style.paragraphSpacingBefore = first ? Self.cardMargin : 0
         style.paragraphSpacing = first ? Self.cardMargin : 0
         style.lineBreakMode = .byClipping
         paragraph.setAttributes([.font: EditorFont.systemFont(ofSize: 0.01),
                                  .foregroundColor: EditorColor.clear, .paragraphStyle: style], range: full)
-        if first { addRichAttachment(paragraph, at: 0, preview: preview) }
+        if first { addRichAttachment(paragraph, at: 0, preview: preview, natural: natural) }
     }
 
     // MARK: Code blocks
@@ -1304,26 +1345,30 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
     /// How much smaller than normal the table's text must be to fit the width. The widest row decides, so all rows
     /// share one size and the columns stay lined up. An edit or a new width styles the whole table again (see
     /// `textStorage(_:didProcessEditing:...)` and `containerWidthMayHaveChanged`), which keeps this cache fresh.
+    private func textTableScale(for blockRange: NSRange, containerWidth: CGFloat, in storage: NSTextStorage) -> CGFloat {
+        let padding = layoutManager?.textContainer?.lineFragmentPadding ?? 5
+        let available = containerWidth - 2 * Self.codeInset - 2 * padding
+        var scale: CGFloat = 1
+        if available > 0 {
+            let source = storage.string as NSString
+            var widest: CGFloat = 0
+            source.enumerateSubstrings(in: blockRange, options: .byLines) { row, _, _, _ in
+                guard let row else { return }
+                widest = max(widest, (row as NSString).size(withAttributes: [.font: EditorTheme.codeFont]).width)
+            }
+            if widest > available { scale = max(0.6, available / widest) }
+        }
+        return scale
+    }
+
     private func tableLayout(forRowAt range: NSRange, in storage: NSTextStorage) -> TableLayout {
-        let source = storage.string as NSString
         guard let block = document.block(at: range.location), case .table = block.kind else {
             return TableLayout(run: range, scale: 1)
         }
         let run = block.range
         if let known = tableLayouts[run.location] { return known }
 
-        let padding = layoutManager?.textContainer?.lineFragmentPadding ?? 5
-        let available = (layoutManager?.textContainer?.size.width ?? 0) - 2 * Self.codeInset - 2 * padding
-        var scale: CGFloat = 1
-        if available > 0 {
-            var widest: CGFloat = 0
-            source.enumerateSubstrings(in: run, options: .byLines) { row, _, _, _ in
-                guard let row else { return }
-                widest = max(widest, (row as NSString).size(withAttributes: [.font: EditorTheme.codeFont]).width)
-            }
-            if widest > available { scale = max(0.6, available / widest) }
-        }
-
+        let scale = textTableScale(for: run, containerWidth: layoutManager?.textContainer?.size.width ?? 0, in: storage)
         let layout = TableLayout(run: run, scale: scale)
         tableLayouts[run.location] = layout
         return layout
@@ -1401,37 +1446,71 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
     // MARK: Width
 
     private var lastContainerWidth: CGFloat = 0
-    private var widthRefreshScheduled = false
+    private var widthRefreshTask: Task<Void, Never>?
 
-    /// Native layout wraps prose during resize. Only width-dependent preview elements need restyling.
+    /// Prose, code blocks, attachments, complete table grids, and fitted rich previews resize synchronously
+    /// via `NSTextLayoutManager` and `DynamicBoundsAttachment`. Only incomplete text-mode tables whose scale
+    /// changed and width-constrained rich previews that cannot reuse a cached snapshot need a settled refresh.
     func containerWidthMayHaveChanged() {
         guard let width = layoutManager?.textContainer?.size.width,
               width > 1, width < 100_000,
               abs(width - lastContainerWidth) > 0.5 else { return }
-        let previous = lastContainerWidth
         lastContainerWidth = width
-        // On the first real width measurement, still refresh if attachments or tables were already laid out at an
-        // uninitialized container width (0 or greatestFiniteMagnitude).
-        let hasWidthDependentBlocks = !richItems.isEmpty || document.blocks.contains { block in
-            switch block.kind {
-            case .attachment, .table, .code: true
-            default: false
-            }
-        }
-        guard (previous > 0 || hasWidthDependentBlocks), !widthRefreshScheduled else { return }
-        widthRefreshScheduled = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.widthRefreshScheduled = false
-            self.tableLayouts.removeAll()
-            let ranges = self.document.blocks.compactMap { block -> NSRange? in
-                switch block.kind {
-                case .attachment, .table, .code: return block.range
-                default: return nil
+
+        var incompleteTableRanges: [NSRange] = []
+        if let storage = contentStorage?.textStorage {
+            for block in document.blocks {
+                guard case .table = block.kind,
+                      !tables.contains(where: { $0.range == block.range }) else { continue }
+                let oldScale = tableLayouts[block.range.location]?.scale ?? 1
+                let newScale = textTableScale(for: block.range, containerWidth: width, in: storage)
+                tableLayouts[block.range.location] = TableLayout(run: block.range, scale: newScale)
+                if abs(oldScale - newScale) > 0.001 {
+                    incompleteTableRanges.append(block.range)
                 }
             }
-            let richRanges = self.richItems.map { (self.parsedText as NSString).lineRange(for: $0.range) }
-            if !ranges.isEmpty || !richRanges.isEmpty { self.invalidate(ranges + richRanges) }
+        }
+        if !incompleteTableRanges.isEmpty {
+            // Defer attribute invalidation out of the active layout pass.
+            let rangesToInvalidate = incompleteTableRanges
+            Task { @MainActor [weak self] in
+                self?.invalidate(rangesToInvalidate)
+            }
+        }
+
+        let available = width - 2 * linePadding
+        guard available > 20 else {
+            widthRefreshTask?.cancel()
+            widthRefreshTask = nil
+            return
+        }
+        let currentSelection = contentStorage?.textStorage.map { clamped(selection, in: $0) } ?? selection
+        let dark = colorScheme == .dark
+        let needsWidthRefresh = richItems.contains { item in
+            guard !richIsEditing(item, selection: currentSelection) else { return false }
+            let fontSize = richFontSize(for: item)
+            return richRenderer.reusablePreview(for: item, width: available, dark: dark, fontSize: fontSize, requester: richRequester) == nil
+        }
+        widthRefreshTask?.cancel()
+        guard needsWidthRefresh else {
+            widthRefreshTask = nil
+            return
+        }
+        widthRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled else { return }
+            self.widthRefreshTask = nil
+            let settledWidth = self.textContainerWidth - 2 * self.linePadding
+            guard settledWidth > 20 else { return }
+            let settledDark = self.colorScheme == .dark
+            let activeSelection = self.contentStorage?.textStorage.map { self.clamped(self.selection, in: $0) } ?? self.selection
+            for item in self.richItems where !self.richIsEditing(item, selection: activeSelection) {
+                let fontSize = self.richFontSize(for: item)
+                guard self.richRenderer.reusablePreview(for: item, width: settledWidth, dark: settledDark, fontSize: fontSize, requester: self.richRequester) == nil else { continue }
+                _ = self.richRenderer.preview(for: item, width: settledWidth, dark: settledDark, fontSize: fontSize, requester: self.richRequester) { [weak self] in
+                    self?.invalidateRichItems(kind: item.kind, content: item.content)
+                }
+            }
         }
     }
 
@@ -1442,6 +1521,20 @@ final class LivePreviewController: NSObject, NSTextContentStorageDelegate, NSTex
             return block.range
         }
         if !ranges.isEmpty { invalidate(ranges) }
+    }
+
+    /// Marks attachment fragments for redraw when cached artwork upgrades in place without changing layout metrics.
+    func redrawAttachment(_ id: UUID) {
+        if let layoutManager, let contentStorage {
+            for block in document.blocks {
+                guard case .attachment(let attachment) = block.kind, attachment.id == id,
+                      let start = contentStorage.location(contentStorage.documentRange.location, offsetBy: block.range.location),
+                      let end = contentStorage.location(start, offsetBy: block.range.length),
+                      let textRange = NSTextRange(location: start, end: end) else { continue }
+                layoutManager.invalidateRenderingAttributes(for: textRange)
+            }
+        }
+        onNeedsDisplay?()
     }
 
     /// Redraws attachment blocks when pictures arrive by sync or an attachment is added.

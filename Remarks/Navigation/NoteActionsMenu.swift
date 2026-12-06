@@ -30,7 +30,7 @@ struct NoteActionsMenu: View {
     var body: some View {
         if !note.isDeleted, note.modelContext != nil {
             if note.deletedAt != nil {
-                Button("Restore", systemImage: "arrow.uturn.backward") { perform { library.restore(note) } }
+                Button("Restore", systemImage: "arrow.up.bin") { perform { library.restore(note) } }
                 Button("Delete Forever", systemImage: "trash", role: .destructive, action: onDeleteForever)
             } else {
                 Button(note.isPinned ? "Unpin" : "Pin", systemImage: note.isPinned ? "pin.slash" : "pin") {
@@ -163,6 +163,7 @@ private struct DeleteForeverConfirmation: ViewModifier {
     @Binding var noteID: UUID?
     let onWillDelete: (UUID) -> Void
     @Environment(\.modelContext) private var context
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content.confirmationDialog("Delete this note forever?", item: $noteID, titleVisibility: .visible) { id in
@@ -170,10 +171,12 @@ private struct DeleteForeverConfirmation: ViewModifier {
                 onWillDelete(id)
                 do {
                     let matches = try context.fetch(FetchDescriptor<Note>(predicate: #Predicate { $0.id == id }))
-                    for note in matches where !note.isDeleted && note.modelContext != nil {
-                        Library(context: context).deleteForever(note)
+                    try withAnimation(reduceMotion ? nil : .default) {
+                        for note in matches where !note.isDeleted && note.modelContext != nil {
+                            Library(context: context).deleteForever(note)
+                        }
+                        try context.save()
                     }
-                    try context.save()
                 } catch {
                     context.rollback()
                     errorMessage = error.localizedDescription

@@ -57,6 +57,11 @@ final class AppearanceModel {
                 self?.revision += 1
             }
         })
+        observerTasks.append(Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: NSColor.systemColorsDidChangeNotification) {
+                self?.revision += 1
+            }
+        })
         #endif
     }
 

@@ -104,11 +104,52 @@ final class RichPreviewRenderer {
         resetOperation = reset
     }
 
+    private func makeContentStyle(for item: RichMarkdown, dark: Bool, fontSize: CGFloat?) -> ContentStyle {
+        ContentStyle(
+            source: item.content,
+            kind: item.kind.rawValue,
+            fontSize: fontSize ?? EditorTheme.proseFont.pointSize,
+            dark: dark
+        )
+    }
+
+    private func makeKey(for item: RichMarkdown, width: CGFloat, dark: Bool, fontSize: CGFloat?) -> Key? {
+        guard width.isFinite, width > 20, item.content.utf16.count <= 20_000 else { return nil }
+        return Key(
+            source: item.content,
+            kind: item.kind.rawValue,
+            width: Int(min(2000, width)),
+            fontSize: fontSize ?? EditorTheme.proseFont.pointSize,
+            dark: dark
+        )
+    }
+
+    func reusablePreview(
+        for item: RichMarkdown,
+        width: CGFloat,
+        dark: Bool,
+        fontSize: CGFloat? = nil,
+        requester: UUID? = nil
+    ) -> (preview: Preview, natural: Preview)? {
+        guard let key = makeKey(for: item, width: width, dark: dark, fontSize: fontSize),
+              let match = cache.reusableEntry(for: key) else { return nil }
+        if let requester {
+            requests.removeValue(forKey: RequestID(requester: requester, style: key.contentAndStyle))
+            pruneQueue()
+        }
+        let natural = cache.largestEntry(for: key.contentAndStyle) ?? match.preview
+        let preview = match.renderedWidth == key.width ? match.preview : match.preview.fitting(width: CGFloat(key.width))
+        return (preview, natural)
+    }
+
+    func cachedNaturalPreview(for item: RichMarkdown, dark: Bool, fontSize: CGFloat? = nil) -> Preview? {
+        guard item.content.utf16.count <= 20_000 else { return nil }
+        return cache.largestEntry(for: makeContentStyle(for: item, dark: dark, fontSize: fontSize))
+    }
+
     func preview(for item: RichMarkdown, width: CGFloat, dark: Bool, fontSize: CGFloat? = nil, requester: UUID? = nil,
                  completion: @escaping () -> Void) -> Preview? {
-        guard width.isFinite, width > 20, item.content.utf16.count <= 20_000 else { return nil }
-        let key = Key(source: item.content, kind: item.kind.rawValue, width: Int(min(2000, width)),
-                      fontSize: fontSize ?? EditorTheme.proseFont.pointSize, dark: dark)
+        guard let key = makeKey(for: item, width: width, dark: dark, fontSize: fontSize) else { return nil }
         let id = RequestID(requester: requester, style: key.contentAndStyle)
         if let value = cache.value(for: key) {
             requests.removeValue(forKey: id)
