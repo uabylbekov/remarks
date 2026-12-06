@@ -7,7 +7,12 @@ import RemarksCore
 struct ContentView: View {
     /// Nothing is selected at first. On a one-column layout a selected place opens its notes at once, so the app would not
     /// start on the folder list. `restorePlace()` selects one where the columns show side by side.
-    @State private var scope: NoteScope?
+    @State private var folderNavigation = FolderNavigation()
+
+    private var scope: NoteScope? {
+        get { folderNavigation.selection }
+        nonmutating set { folderNavigation.selection = newValue }
+    }
     @State private var selectedNoteID: UUID?
     @State private var draft: DraftNote?
     @State private var didRestorePlace = false
@@ -60,25 +65,42 @@ struct ContentView: View {
         return true
     }
 
+    #if os(iOS)
+    /// The notes in one place. A subfolder pushed onto the stack gets its own list, and a note made there is a draft of it.
+    private func noteList(in place: NoteScope, isOnTop: Bool, folderPath: Binding<[FolderLink]>) -> some View {
+        NoteListView(
+            scope: place,
+            selectedNoteID: $selectedNoteID,
+            reconcilesSelection: isOnTop,
+            listsSubfolders: horizontalSizeClass == .compact,
+            folderPath: folderPath,
+            onWillCreateNote: { settleDraftNote(ifMatching: draft?.id) },
+            onCreatedNote: { draft = DraftNote(id: $0, scope: place) }
+        )
+    }
+    #endif
+
+    private func openNoteFromSidebar(_ id: UUID) {
+        settleDraftNote(ifMatching: draft?.id)
+        let place: NoteScope
+        switch scope {
+        case .folder, .unfiled, .all, .tag:
+            place = scope ?? .all
+        case .trash, nil:
+            place = .all
+        }
+        scope = place
+        draft = DraftNote(id: id, scope: place)
+        selectedNoteID = id
+        preferredColumn = .detail
+    }
+
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility, preferredCompactColumn: $preferredColumn) {
             SidebarView(
-                selection: $scope,
+                selection: $folderNavigation.sidebarSelection,
                 asksNewFolder: $asksNewFolder,
-                openNote: { id in
-                    settleDraftNote(ifMatching: draft?.id)
-                    let place: NoteScope
-                    switch scope {
-                    case .folder, .unfiled, .all, .tag:
-                        place = scope ?? .all
-                    case .trash, nil:
-                        place = .all
-                    }
-                    scope = place
-                    draft = DraftNote(id: id, scope: place)
-                    selectedNoteID = id
-                    preferredColumn = .detail
-                },
+                openNote: openNoteFromSidebar,
                 onWillTrashFolder: { folder in
                     if let draftID = draft?.id,
                        draftNote(withID: draftID).flatMap(\.folder).map({ $0.id == folder.id || Library.isDescendant($0, of: folder) }) == true,
@@ -86,7 +108,8 @@ struct ContentView: View {
                        selectedNoteID == draftID {
                         selectedNoteID = nil
                     }
-                }
+                },
+                showsNewNote: horizontalSizeClass == .compact
             )
             #if os(macOS)
             .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 320)
@@ -94,14 +117,12 @@ struct ContentView: View {
         } content: {
             #if os(iOS)
             Group {
-                if let scope {
-                    NoteListView(
-                        scope: scope,
-                        selectedNoteID: $selectedNoteID,
-                        onWillCreateNote: { settleDraftNote(ifMatching: draft?.id) },
-                        onCreatedNote: { draft = DraftNote(id: $0, scope: scope) }
-                    )
-                    .id(scope)
+                if let root = folderNavigation.root {
+                    // Keep the column root stable during pushes; scene storage follows the visible destination.
+                    FolderStack(root: root, path: $folderNavigation.path) { place, isOnTop, folderPath in
+                        noteList(in: place, isOnTop: isOnTop, folderPath: folderPath)
+                    }
+                    .id(root)
                 } else {
                     Color.clear
                 }
@@ -184,7 +205,10 @@ struct ContentView: View {
         // A window that starts one column wide has no place selected. When it widens (Split View, Stage Manager, rotation)
         // the sidebar would have nothing selected next to the list, so it gets the default place.
         .onChange(of: horizontalSizeClass) {
-            if horizontalSizeClass != .compact, scope == nil { scope = .all }
+            if horizontalSizeClass != .compact {
+                folderNavigation.showCurrentFolderAsRoot()
+                if scope == nil { scope = .all }
+            }
         }
         .onChange(of: scope) { oldScope, newScope in
             guard oldScope != nil, oldScope != newScope else { return }
@@ -240,6 +264,25 @@ struct ContentView: View {
     }
     #endif
 }
+
+#if os(iOS)
+/// The content column on a one-column layout: the notes in a place, with each subfolder pushed on top. Every list on the
+/// stack shares the selected note, so only the one on top checks that the note belongs to it.
+private struct FolderStack<NoteList: View>: View {
+    let root: NoteScope
+    @Binding var path: [FolderLink]
+    let noteList: (_ place: NoteScope, _ isOnTop: Bool, _ folderPath: Binding<[FolderLink]>) -> NoteList
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            noteList(root, path.isEmpty, $path)
+                .navigationDestination(for: FolderLink.self) { link in
+                    noteList(.folder(link.id), link == path.last, $path)
+                }
+        }
+    }
+}
+#endif
 
 /// Persists the active window's folder and note selection in `@SceneStorage` without invalidating `ContentView` on
 /// every selection change during navigation transitions.

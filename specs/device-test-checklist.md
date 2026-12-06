@@ -41,6 +41,10 @@ This is the riskiest change. It decides what happens when a note changes while i
 
 ## 4. Editor look and feel
 
+- [ ] iPhone, iPad, and Mac: select Synthwave in Appearance settings. Both the preview and an open code block show a subtle glow in Light Mode and the stronger existing glow in Dark Mode; comments do not glow. Increase Contrast suppresses glow in both. Switch repeatedly between Synthwave and the other themes near the row/grid width boundary: selecting a theme does not shift the row. Repeat at the largest accessibility text size and with VoiceOver; selection remains announced and visible through the border.
+
+- [ ] iPhone, iPad, and Mac: in Appearance settings, compare the preview canvas with an open editor in Light and Dark Mode. The canvas (including the row insets) matches the editor; code retains its selected theme background. Try every code theme, Increase Contrast, Reduce Transparency, and the largest accessibility text size. The preview remains readable without clipping, and VoiceOver reads the combined sample.
+
 | # | Do this | Expect |
 |---|---|---|
 | 4.1 | Type a fenced code block on the iPhone (use the ``` button on the keyboard bar) | A card appears with a language label when you tap outside it |
@@ -125,7 +129,7 @@ This is the riskiest change. It decides what happens when a note changes while i
 | 10.3 | Type `---` on its own line, then move away | A horizontal line across the text |
 | 10.4 | Tap a link in a line the caret is not on (iPhone), or click it (Mac) | It opens. In the line the caret is on, a tap only places the caret |
 | 10.5 | A table with many columns on the iPhone | The font shrinks to fit (down to 60%); rotate the phone and it re-fits |
-| 10.6 | Settings, drag **Line Spacing** | Open notes re-space at once; typing the first letter on a new empty line does not move the line |
+| 10.6 | Settings, drag **Line Height** | Open notes re-space at once; typing the first letter on a new empty prose or code line does not shift the line or resize the caret |
 | 10.7 | Settings, turn **Ligatures** off with Fira Code or JetBrains Mono | `->` and `!=` in code show as separate characters |
 | 10.8 | Install over an older build that has notes (schema migration) | The app opens and the notes are all there |
 | 10.9 | Mac: at the end of a note, type `## Title` and press Return; then in a note ending with an open code block, press Return at the end | The blinking caret is visible on the new line right away, without pressing another key. Repeat with line spacing at 0 and at the default |
@@ -137,7 +141,7 @@ This is the riskiest change. It decides what happens when a note changes while i
 | 11.1 | Turn on VoiceOver (iPhone or Mac) and navigate through a Markdown table in a note | Each cell announces its header/row/column position and text, double-tapping edits it, and the VoiceOver Actions rotor offers Insert/Delete Row/Column and Delete Table |
 | 11.2 | With VoiceOver on, open Appearance Settings | On iPhone, the **Size** and **Line Spacing** sliders announce their titles without reading decorative "A" labels; **Theme** switches cleanly via the accessibility picker |
 | 11.3 | iPhone: enable Larger Accessibility Sizes and set Dynamic Type to the largest size (AX5), then open Appearance Settings and a note with a table, PDF attachment chip, and active keyboard formatting bar | Theme swatches wrap cleanly in an adaptive grid; formatting bar icons stay unclipped inside 44 pt touch targets; table rows and cell menus remain legible; the attachment chip scales its filename and size without truncation |
-| 11.4 | Toggle **Increase Contrast** on and off in System Settings (Mac) or Display & Text Size (iPhone) while a note is open | The open editor updates immediately without relaunch: unchecked checkbox rings thicken with higher contrast, table borders/dividers sharpen, attachment chips gain a clear border, and active keyboard bar buttons show a tint outline |
+| 11.4 | Toggle **Increase Contrast** on and off in System Settings (Mac) or Display & Text Size (iPhone) while a note is open | The open editor updates immediately without relaunch: unchecked checkbox rings thicken with higher contrast, table borders/dividers sharpen, attachment chips gain a clear border, and active keyboard bar and iPad toolbar buttons keep high-contrast fill and symbol colors |
 | 11.5 | Set a bright accent color (e.g. Yellow or Amber) and check a `- [x]` task item | The checkmark inside the filled circle uses a dark stroke so it stays clearly legible |
 
 ## When something fails
@@ -157,3 +161,66 @@ Remaining checks on iPhone, iPad, and Mac:
 - Dynamic Type: at the largest accessibility size the Copy circle and its icon grow with the text, the fence row stays clear of it, and the code text does not run underneath. Repeat with the text size setting at its smallest and largest.
 - Touch target: on iPhone and iPad the Copy button responds to a touch within a 44 pt square around the circle. Tap just outside the circle on all sides to confirm it copies, and that a tap on the first code line's text still places the caret.
 - Inline code that wraps across two lines: each line's pill ends at the last visible character, with no extra space at the wrap. Check in a bullet, a checklist item and plain text.
+
+## Synthwave code theme
+
+- [ ] On Mac, iPhone, and iPad, select Synthwave in Appearance. Open a Swift fenced block with keywords, strings, comments, numbers, and types. In Dark Mode the deep purple code background remains visible against the editor, with glow around every highlighted token except comments (including function names, types, and numbers) in both the settings preview and actual notes. Check at the smallest and largest code sizes for clipping and legibility.
+- [ ] Switch to Light Mode and enable Increase Contrast while the note is open. The palette remains readable and glow disappears. Switch back and confirm glow returns. Repeat with Reduce Transparency and Reduce Motion; there is no animation.
+- [ ] iPhone and iPad only (the Mac render and copy paths are covered by tests): in Dark Mode the glow draws around keywords, strings, functions, types, and numbers, and it is gone in Light Mode and under Increase Contrast without reopening the note. Select code, copy, and paste as rich text into Notes or Pages: the pasted text has no glow.
+- [ ] Open a note with a very large Swift code block (a few thousand lines) in Synthwave and scroll: opening and scrolling feel the same as in the Standard theme.
+- [ ] Change to another theme, edit text after a glowing keyword, copy code, undo, and export Markdown. No shadow leaks into prose or other themes, and Markdown remains unchanged.
+- [ ] With VoiceOver and accessibility text sizes, select Synthwave, verify the theme name and selected state, and check that the theme choices remain reachable. Compare the settings preview’s glow with an actual note.
+
+## Monokai code theme
+
+- [ ] On Mac, iPhone, and iPad, select Monokai in Dark Mode and open a fenced code block. The darker olive-black card is visible against the editor background (black on iPhone, `#1E1E1E` on Mac) and its text is readable. If the card blends in, raise the surface slightly in `CodeTheme.monokai`.
+
+## Drawn bullets
+
+- [ ] On Mac, iPhone, and iPad, type `- item` (also `* item` and `+ item`): the mark shows as • as soon as the space is typed, and the stored text is still `- item` (check the source or export). Wrap a long bullet and a nested bullet: wrapped lines line up under the text, not under the bullet.
+- [ ] Place the caret before and after the bullet, backspace through the marker and the space, and undo: nothing jumps, and Return on an empty bullet ends the list as before.
+- [ ] Largest accessibility text size: the bullet scales with the text and stays aligned. VoiceOver reads the line as a list item or reads the bullet naturally (note what it announces).
+- [ ] Select and copy a bulleted list, paste into a plain-text field: the pasted text uses `-`, not •.
+- [ ] The bullet is the accent color. On Mac, switch the system accent (Settings > Appearance) to Yellow, then Graphite, in Light and Dark: the bullet stays visible (a light accent on a light editor falls back to gray) and changes without reopening the note. Turn on Increase Contrast: the bullet becomes the text color.
+- [ ] Numbered lists are unchanged (gray `1.`).
+
+## Subfolders in the note list
+
+- [ ] iPhone and iPad search regression: open a notes list from the sidebar, enter and dismiss search, push a child folder, and repeat. Search appears below the navigation title without pulling to reveal it, appears once per transition, and produces no search navigation-item ownership assertions. The bottom bar keeps New Note. Search scopes, filtering, and New Note still use the visible folder. Check Dynamic Type, VoiceOver, Increase Contrast, Dark Mode, and Reduce Motion.
+- [ ] iPhone sidebar toolbar regression: return from a notes list using Back and swipe-back, including after dismissing search. New Folder stays visible throughout the return transition and opens the naming alert once. Repeat with Reduce Motion and the largest accessibility text size.
+
+- [ ] iPhone regression: open a parent folder, then a child folder. The child list opens directly, with no blank detail screen. One Back returns to the parent, including after several nested folders. Opening a note in the child and going Back returns to that child. Complete a swipe-back and cancel another halfway through: neither duplicates a folder or opens a blank editor.
+
+- [ ] iPhone: open a folder that has subfolders. A **Folders** section is listed above its notes with one row per subfolder and its note count. Tap a row: that folder opens with its own subfolders and notes. Back (and swipe-back) returns to the parent folder's list, and the last Back reaches the sidebar.
+- [ ] iPhone: open a note from a subfolder's list, then Back: the subfolder's list shows again. Back twice more reaches the parent, then the sidebar. The note you opened is closed once its folder is no longer the one shown.
+- [ ] iPhone: a folder with only subfolders shows the Folders section and no "No Notes". A folder without subfolders looks as before. A subfolder moved to Recently Deleted disappears from the section. Searching hides the section.
+- [ ] iPad in a narrow window (Split View, Slide Over): same as iPhone. Push a child folder, then widen the window: the Folders section goes away, the child remains visible as the column root, and the sidebar highlights and reveals that child. Compact folder history is cleared; choosing the parent in the sidebar opens its notes. Narrow again: the child remains the root and new subfolder pushes support Back normally.
+- [ ] iPad: push a child folder in a narrow window, open one of its notes, then widen and restore the scene. The saved location is the child folder and its selected note remains open. A fresh compact launch still starts at the sidebar.
+- [ ] iPad in landscape and portrait with the sidebar and list both showing: the sidebar's bottom bar has only New Folder (on the left), the list has the one New Note button, and a folder with subfolders shows no Folders section in the list. iPhone: the sidebar's bottom bar has both New Folder and New Note.
+- [ ] iPad (full width) and Mac: the note list has no Folders section. Selecting a folder in the sidebar also opens it there, with its ancestors, so its subfolders show under it. Collapse it by hand: it stays collapsed until the selection changes.
+- [ ] iPhone and iPad: search inside a folder (so the All Notes / folder scopes show). The results card sits clear of the scopes, under a heading with the match count, and rows are as tall as the system cells make them. Check at the largest text size.
+- [ ] iPhone and iPad: swipe-delete a note that is the last row of its card, then one in the middle, and delete a note that is alone in its section. The card closes up with rounded corners the whole way: no square-cornered leftover of the row, and no row text drawn over the next heading. Pin and unpin a note, and make a new one: the rows move smoothly.
+- [ ] iPhone and iPad: the note list is rounded cards on a grey background in every place (All Notes, a folder, a pushed subfolder, Recently Deleted, search results). Pinned and date headings, thumbnails, swipe actions, and the search field below the navigation title still work.
+- [ ] VoiceOver reads each subfolder row as its name with its note count and says it opens a folder. At the largest accessibility text size the rows stay readable.
+
+## iPad formatting toolbar
+
+- [ ] Activate and deactivate Bold, Italic, and lists at the caret: each control stays in the same shared toolbar capsule. Focus still adds Done. Check Light/Dark Mode, Increase Contrast, custom yellow and dark tints, VoiceOver selected state, and keyboard activation.
+- [ ] Recently Deleted: cancel a permanent deletion and confirm the note remains. Confirm deletion and check that the row and any empty date section animate away, without a blank row or premature disappearance. Repeat for Empty Recently Deleted and with Reduce Motion enabled.
+
+- [ ] iPad at full width: open a note. The navigation bar shows Heading, Bold, Italic, Checklist, Table, Attach, the two lists and a More menu, then the note's `…` menu. Put the caret in a bulleted line: the bullet button is filled. Each button formats the note as it does on the Mac.
+- [ ] iPad in a narrow window (Split View, Slide Over) and iPhone: the navigation bar shows only Back and `…`, and the formatting is in the keyboard bar.
+- [ ] A note in Recently Deleted and a table cell being edited: the formatting buttons are dimmed.
+- [ ] VoiceOver reads each button by name and says whether it is on. At the largest accessibility text size the bar folds the last buttons into the overflow menu.
+
+## Undo, redo, and Done on iPhone and iPad
+
+- [ ] iPhone: open a note. The navigation bar shows Back, Undo, Redo and `…`, with Undo and Redo dimmed. Tap into the text: a Done button (a checkmark) appears at the right, and the keyboard bar above the keyboard has formatting buttons only, with no Hide Keyboard button.
+- [ ] In the keyboard bar, an active command (put the caret in a bulleted line, or bold text) is a solid circle of the tint with a contrasting symbol (white or dark depending on tint and appearance), like the selected button of the iPad toolbar, in Light and Dark Mode, with Increase Contrast, and with custom/bright accent tints.
+- [ ] Type, then tap Undo: the typing goes, Undo dims and Redo lights up. Tap Redo: it comes back. Make several edits (typing, a list, bold): each Undo steps back one, as shaking the device does.
+- [ ] Tap into the text and tap Done, a few times: the undo, redo and `…` group slides over and Done grows out of it in one motion, and on the way out Done folds back into the group. Nothing jumps first and fades in afterwards.
+- [ ] Tap Done: the keyboard goes away and Done disappears. Open a different note: Undo and Redo start dimmed.
+- [ ] Tap into a table cell: Done is shown, Undo and Redo are dimmed, and Done puts the keyboard away.
+- [ ] A note in Recently Deleted: Undo and Redo are dimmed and there is no Done. Restore (a tray with an up arrow) looks different from Undo (a curved back arrow), in the navigation bar, the swipe action, and the context menu.
+- [ ] iPad full width: Undo, Redo, Done and the formatting buttons share the bar, with the last ones folded into the `»` menu when it is narrow. The keyboard bar is not shown above the on-screen keyboard. Resize into Split View and back: the keyboard bar comes and goes with the width, with the keyboard up.
+- [ ] Largest accessibility text size and VoiceOver: Undo, Redo and Done are all reachable and read by name, and the navigation bar is not cut off. The Hide Keyboard string is no longer used.

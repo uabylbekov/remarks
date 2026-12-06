@@ -46,15 +46,29 @@ extension MarkdownCommand {
     }
 }
 
-/// One command catalog for every surface that offers formatting. Add commands here so one surface cannot silently lose an
-/// editing capability.
+/// One list of formatting controls for every surface that offers formatting: the Mac and iPad toolbars and the iPhone
+/// keyboard bar. Add a command here so one surface cannot silently lose an editing capability.
 enum EditorCommandCatalog {
-    /// Every command, in the order the keyboard bar shows them: the most used first, because the last ones are scrolled
-    /// out of sight.
-    static let keyboardBar: [MarkdownCommand] = [
-        .heading, .bold, .italic, .checklist, .bulletList, .numberedList, .quote, .table,
-        .codeBlock, .inlineCode, .link, .strikethrough, .math, .diagram,
+    /// A control on a formatting surface: a command, or the menu of places to attach from.
+    enum Item: Hashable {
+        case command(MarkdownCommand)
+        case attach
+    }
+
+    /// The controls a toolbar shows in the open, the most used first, because the last ones are folded into the » menu
+    /// when the window is narrow, or scrolled out of sight on the keyboard bar.
+    static let primary: [Item] = [
+        .command(.heading), .command(.bold), .command(.italic), .command(.checklist), .command(.table),
+        .attach, .command(.bulletList), .command(.numberedList),
     ]
+
+    /// The rest. A toolbar keeps them in its More menu; the keyboard bar has room to scroll on through them.
+    static let more: [MarkdownCommand] = [
+        .strikethrough, .quote, .inlineCode, .codeBlock, .math, .diagram, .link,
+    ]
+
+    /// Every control in order.
+    static var all: [Item] { primary + more.map(Item.command) }
 }
 
 extension AttachmentSource {
@@ -121,8 +135,8 @@ struct AttachMenu: View {
     }
 }
 
-#if os(macOS)
-/// The Mac has no keyboard bar, so the formatting commands live in the window toolbar.
+/// The Mac has no keyboard bar, so the formatting commands live in the window toolbar. The iPad, with room in the navigation
+/// bar, has them there too.
 struct FormattingToolbarContent: ToolbarContent {
     let commands: EditorCommands?
     /// Off while no note is open or a note is in Recently Deleted, so the toolbar is there but inactive, as in Apple Notes.
@@ -137,36 +151,41 @@ struct FormattingToolbarContent: ToolbarContent {
     }
 
     var body: some ToolbarContent {
-        // The most used first: the system folds the last buttons into the » menu when the window is narrow.
+        // The catalog's order: the system folds the last buttons into the » menu when the window is narrow.
         ToolbarItemGroup(placement: .secondaryAction) {
             Group {
-                CommandButton(.heading, isActive: isActive(.heading)) { commands?.perform($0) }
-                CommandButton(.bold, isActive: isActive(.bold)) { commands?.perform($0) }
-                CommandButton(.italic, isActive: isActive(.italic)) { commands?.perform($0) }
-                CommandButton(.checklist, isActive: isActive(.checklist)) { commands?.perform($0) }
-                CommandButton(.table, isActive: isActive(.table)) { commands?.perform($0) }
-                AttachMenu { commands?.attach(from: $0) }
-                CommandButton(.bulletList, isActive: isActive(.bulletList)) { commands?.perform($0) }
-                CommandButton(.numberedList, isActive: isActive(.numberedList)) { commands?.perform($0) }
+                ForEach(EditorCommandCatalog.primary, id: \.self) { item in
+                    switch item {
+                    case .command(let command):
+                        #if os(iOS)
+                        ToolbarCommandButton(command: command, isActive: isActive(command)) { commands?.perform($0) }
+                        #else
+                        CommandButton(command, isActive: isActive(command)) { commands?.perform($0) }
+                        #endif
+                    case .attach:
+                        AttachMenu { commands?.attach(from: $0) }
+                            #if os(iOS)
+                            .tint(.primary)
+                            #endif
+                    }
+                }
                 Menu("More", systemImage: "ellipsis") {
                     // macOS 27 hides SF Symbols in menus by default unless explicitly opted in.
                     Group {
-                        CommandButton(.strikethrough, isActive: isActive(.strikethrough)) { commands?.perform($0) }
-                        CommandButton(.quote, isActive: isActive(.quote)) { commands?.perform($0) }
-                        CommandButton(.inlineCode, isActive: isActive(.inlineCode)) { commands?.perform($0) }
-                        CommandButton(.codeBlock, isActive: isActive(.codeBlock)) { commands?.perform($0) }
-                        CommandButton(.math, isActive: isActive(.math)) { commands?.perform($0) }
-                        CommandButton(.diagram, isActive: isActive(.diagram)) { commands?.perform($0) }
-                        CommandButton(.link, isActive: isActive(.link)) { commands?.perform($0) }
+                        ForEach(EditorCommandCatalog.more, id: \.self) { command in
+                            CommandButton(command, isActive: isActive(command)) { commands?.perform($0) }
+                        }
                     }
                     .labelStyle(.titleAndIcon)
                 }
+                #if os(iOS)
+                .tint(.primary)
+                #endif
             }
             .disabled(isDisabled)
         }
     }
 }
-#endif
 
 #if os(iOS)
 private extension View {
@@ -176,13 +195,144 @@ private extension View {
     }
 }
 
-/// The bar above the keyboard: every command in a scrolling glass capsule, attachments after the lists and tables, and
-/// a separate Hide Keyboard button. It floats with a gap above the keyboard, like the system's own bars.
+/// Resolves inherited tint and appearance for the native toolbar and the custom keyboard accessory.
+private struct ActiveTintForegroundProbe: UIViewRepresentable {
+    var tint: Binding<Color>? = nil
+    var foreground: Binding<Color>? = nil
+
+    final class ProbeView: UIView {
+        var onResolve: ((UIColor, UITraitCollection) -> Void)?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+            registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (view: ProbeView, _) in
+                view.onResolve?(view.tintColor, view.traitCollection)
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) is not supported")
+        }
+
+        override func tintColorDidChange() {
+            super.tintColorDidChange()
+            onResolve?(tintColor, traitCollection)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onResolve?(tintColor, traitCollection)
+        }
+    }
+
+    final class Coordinator {
+        var lastTintKey: String?
+        var lastIsDark: Bool?
+        var lastAppearance: UIUserInterfaceStyle?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        let coordinator = context.coordinator
+        view.onResolve = { tintColor, traits in
+            let resolvedTint = tintColor.resolvedColor(with: traits)
+            var tr: CGFloat = 0, tg: CGFloat = 0, tb: CGFloat = 0, ta: CGFloat = 0
+            resolvedTint.getRed(&tr, green: &tg, blue: &tb, alpha: &ta)
+            let tintKey = "\(Int((tr * 255).rounded()))-\(Int((tg * 255).rounded()))-\(Int((tb * 255).rounded()))"
+
+            var resolvedFg: UIColor = .white
+            traits.performAsCurrent {
+                resolvedFg = EditorTheme.contrastingForeground(over: resolvedTint)
+            }
+            var fr: CGFloat = 0, fg: CGFloat = 0, fb: CGFloat = 0, fa: CGFloat = 0
+            resolvedFg.getRed(&fr, green: &fg, blue: &fb, alpha: &fa)
+            let isDark = (fr + fg + fb) < 1.5
+
+            guard coordinator.lastTintKey != tintKey || coordinator.lastIsDark != isDark || coordinator.lastAppearance != traits.userInterfaceStyle else { return }
+            coordinator.lastTintKey = tintKey
+            coordinator.lastIsDark = isDark
+            coordinator.lastAppearance = traits.userInterfaceStyle
+            // Native toolbar toggles choose their own ink. Use a semantic tint when the inherited color
+            // cannot contrast with that ink; foreground overrides aren't honored by the native item.
+            let nativeInk = traits.userInterfaceStyle == .dark
+                ? RGB(red: 0, green: 0, blue: 0)
+                : RGB(red: 1, green: 1, blue: 1)
+            let tintRGB = RGB(red: Double(tr), green: Double(tg), blue: Double(tb))
+            let toolbarTint = nativeInk.contrast(with: tintRGB) >= 4.5
+                ? resolvedTint : UIColor.label.resolvedColor(with: traits)
+            let nextTint = Color(uiColor: toolbarTint)
+            let nextForeground = Color(uiColor: resolvedFg)
+            DispatchQueue.main.async {
+                tint?.wrappedValue = nextTint
+                foreground?.wrappedValue = nextForeground
+            }
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.onResolve?(uiView.tintColor, uiView.traitCollection)
+    }
+}
+
+/// A native toolbar toggle keeps its shared background and identity as formatting changes at the caret.
+private struct ToolbarCommandButton: View {
+    let command: MarkdownCommand
+    let isActive: Bool
+    let perform: (MarkdownCommand) -> Void
+    @State private var activeTint = Color(uiColor: .tintColor)
+
+    var body: some View {
+        Toggle(isOn: Binding(get: { isActive }, set: { _ in perform(command) })) {
+            Label {
+                Text(command.title)
+            } icon: {
+                Image(systemName: command.systemImage)
+            }
+        }
+        .toggleStyle(.button)
+        .tint(isActive ? activeTint : Color.primary)
+        .background {
+            ActiveTintForegroundProbe(tint: $activeTint)
+                .frame(width: 0, height: 0)
+        }
+    }
+}
+
+/// A formatting command in the keyboard bar. An active command is filled with the tint, as the selected button of a
+/// toolbar is, so the bar and the navigation bar mark formatting the same way. The default style would only wash the
+/// button with a pale tint.
+private struct KeyboardCommandButton: View {
+    let command: MarkdownCommand
+    let isActive: Bool
+    let activeForeground: Color
+    let perform: (MarkdownCommand) -> Void
+
+    var body: some View {
+        if isActive {
+            CommandButton(command, isActive: true, perform: perform)
+                .buttonStyle(.borderedProminent)
+                .foregroundStyle(activeForeground)
+        } else {
+            CommandButton(command, isActive: false, perform: perform)
+                .foregroundStyle(.primary)
+        }
+    }
+}
+
+/// The bar above the keyboard: every control of the catalog, in its order, in a scrolling glass capsule. It floats with a
+/// gap above the keyboard, like the system's own bars. Done is in the navigation bar.
 struct KeyboardFormattingBar: View {
     let commands: EditorCommands?
     let perform: (MarkdownCommand) -> Void
     let attach: (AttachmentSource) -> Void
-    let dismiss: () -> Void
+    @State private var activeForeground = Color(uiColor: EditorTheme.contrastingForeground(over: .tintColor))
 
     private var formattingDisabled: Bool {
         commands?.isEditingTableCell == true || commands?.isReadOnly == true
@@ -193,13 +343,21 @@ struct KeyboardFormattingBar: View {
             HStack(spacing: 8) {
                 ScrollView(.horizontal) {
                     HStack(spacing: 0) {
-                        ForEach(EditorCommandCatalog.keyboardBar, id: \.self) { command in
-                            let active = !formattingDisabled && commands?.activeCommands.contains(command) == true
-                            CommandButton(command, isActive: active, perform: perform)
+                        ForEach(EditorCommandCatalog.all, id: \.self) { item in
+                            switch item {
+                            case .command(let command):
+                                let active = !formattingDisabled && commands?.activeCommands.contains(command) == true
+                                KeyboardCommandButton(
+                                    command: command,
+                                    isActive: active,
+                                    activeForeground: activeForeground,
+                                    perform: perform
+                                )
                                 .touchTarget()
-                            if command == .table {
+                            case .attach:
                                 AttachMenu(attach: attach)
                                     .buttonStyle(.plain)
+                                    .foregroundStyle(.primary)
                                     .touchTarget()
                             }
                         }
@@ -207,23 +365,24 @@ struct KeyboardFormattingBar: View {
                     .padding(.horizontal, 6)
                 }
                 .scrollIndicators(.hidden)
+                // Keep automatic ScrollView edge blur off the 44pt capsule so buttons stay crisp at every contrast setting.
+                .scrollEdgeEffectHidden(true, for: .all)
                 .glassEffect(.regular, in: .capsule)
-                // While a table cell owns input or a note is read-only, disable formatting while keeping Hide Keyboard active.
+                // While a table cell owns input or a note is read-only, formatting is off.
                 .disabled(formattingDisabled)
-
-                Button("Hide Keyboard", systemImage: "keyboard.chevron.compact.down", action: dismiss)
-                    .buttonStyle(.plain)
-                    .touchTarget()
-                    .glassEffect(.regular.interactive(), in: .circle)
             }
         }
+        .background {
+            ActiveTintForegroundProbe(foreground: $activeForeground)
+                .frame(width: 0, height: 0)
+        }
         .labelStyle(.iconOnly)
-        // The command toggles keep the default button style: the plain one would hide the tint that marks the active ones.
         .menuStyle(.button)
+        // Round, like the buttons of a toolbar, so an active command is a circle of tint and not a rounded square.
+        .buttonBorderShape(.circle)
         .font(.title3)
         // Keep accessory icons within the 44pt bar targets even when AX1–AX5 text sizes are active.
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-        .foregroundStyle(.primary)
         .padding(.horizontal, 8)
         .padding(.bottom, 8)
     }
@@ -232,6 +391,6 @@ struct KeyboardFormattingBar: View {
 #Preview("Keyboard bar, Bold and bullet list active") {
     let commands = EditorCommands()
     commands.activeCommands = [.bold, .bulletList]
-    return KeyboardFormattingBar(commands: commands, perform: { _ in }, attach: { _ in }, dismiss: {})
+    return KeyboardFormattingBar(commands: commands, perform: { _ in }, attach: { _ in })
 }
 #endif

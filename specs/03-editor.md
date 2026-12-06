@@ -37,7 +37,9 @@ supersedes the historical keyboard-bar and source-mode presentation descriptions
 | E5 | Smart quotes, smart dashes, and text replacement are off, because they would corrupt Markdown and code | Done |
 | E6 | Fenced code blocks: fences hidden unless the caret is inside the block, text-margin-aligned card background in the active code theme, code font, syntax colors by fence language | Done |
 | E7 | `#` headings: sized and bold, marks hidden unless the caret is on the line | Done |
-| E8 | **iPhone keyboard bar**: code block, inline code, heading, bold, italic, strikethrough, bullets, numbered list, checklist, quote, link, and hide-keyboard. Scrolls sideways | Done, needs device testing |
+| E8 | **iPhone keyboard bar** (one column wide only): the same controls in the same order as the Mac and iPad toolbars (heading, bold, italic, checklist, table, attach, bullets, numbered list, then strikethrough, quote, inline code, code block, equation, diagram, link; all from `EditorCommandCatalog`). Scrolls sideways. It has no Hide Keyboard button: Done (E8b) ends editing | Done, needs device testing |
+| E8b | **Undo, redo, and Done on iPhone and iPad**: the navigation bar has Undo and Redo beside the note's `…` menu (dimmed when there is nothing to undo or redo, and while a table cell has the keyboard or the note is read-only). While the keyboard is up, a Done button (the system confirm button) ends editing, the same at every width. The Mac has none of these: ⌘Z and the Edit menu cover undo and redo, and there is no software keyboard. At regular width the keyboard bar is not shown, because the navigation bar has the formatting buttons | Done (checked on the iPhone and iPad simulators), needs device testing |
+| E8a | **iPad formatting toolbar**: at regular width the editor's navigation bar carries the same formatting buttons as the Mac (heading, bold, italic, checklist, table, attach, lists, and a More menu), in the middle of the bar (`.toolbarRole(.editor)`) beside the note's `…` menu. Native button-style toggles show the formatting at the caret without replacing a control or adding a separate glass background. The system owns selected symbol ink; an inherited tint that cannot contrast with it falls back to a semantic tint. One column wide (iPhone, a narrow iPad window) the keyboard bar has them instead, and the navigation bar is unchanged. The keyboard bar is not shown at this width (E8b) | Done (checked on the iPad simulator), needs device testing |
 | E9 | Shortcuts (hardware keyboard on iPad, Mac): ⌘B bold, ⌘I italic, ⌘E inline code, ⌘K link, ⌥⌘C code block | Done, needs device testing |
 | E10 | Formatting commands go through the text input system, so undo and redo work | Done, needs device testing |
 
@@ -60,7 +62,7 @@ Each visible fenced code card has a native Copy button, sized from `EditorTheme.
 
 ## Known gaps (to build)
 
-1. Plain bullets and numbered lists still show raw `-` and `1.`. Draw bullets, and style block quotes (a bar instead of `>`), tables, and horizontal rules.
+1. Bullets are drawn as • (see below). Numbered lists still show raw `1.`. Block quotes (a bar instead of `>`), tables, and horizontal rules are still to style.
 2. Tapping a link does not open it yet. Image syntax is not rendered.
 3. A checked item's text starts slightly further right than an unchecked one (the `x` is a different width than a space).
 4. `~~~` fences, fences inside lists or quotes (the scanner handles ``` only).
@@ -88,3 +90,7 @@ To run on devices (not yet verified):
 8. Type 20,000 characters of mixed prose and code: no visible lag.
 9. Rotate and use Dynamic Type at accessibility sizes: text and the keyboard bar stay usable.
 10. On iPhone Duo (inner and outer display): the keyboard bar and editor adapt, and nothing sits under the camera region.
+
+## Bullets
+
+A bullet mark (`-`, `*` or `+`) is drawn as • in the system accent color when that has at least 3:1 contrast against the editor background (a bullet is a graphic mark), otherwise in the dim marker color (the secondary label color), and in the primary text color under Increase Contrast. The rule is `ListMarkerTint` in `RemarksCore`. The color is dynamic, so it follows light and dark appearance and a changed system accent. Numbered marks stay dim: they are text, which needs 4.5:1, and the default blue is only about 4.0:1 on white, so a tint would show in Dark Mode but not in Light Mode. This is display-only: the display paragraph swaps the one mark character for one • character, so the stored Markdown, copy, undo, sync, export, and every selection offset are unchanged. The hanging indent is measured after the swap, so wrapped lines continue under the text after the bullet, and nested bullets keep their indentation. Numbered lists, checklists, and quotes are unchanged. There is no per-level marker yet (• at every level).

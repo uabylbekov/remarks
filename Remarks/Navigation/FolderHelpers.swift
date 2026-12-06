@@ -2,6 +2,14 @@ import Foundation
 import SwiftData
 import RemarksCore
 
+/// Where the note list lists subfolders. At compact width the sidebar is a screen of its own, so the list leads into the
+/// subfolders and Back returns to the parent. Wider, the sidebar tree beside the list already shows them.
+enum SubfolderListing {
+    static func isShown(isCompactWidth: Bool, isSearching: Bool, hasSubfolders: Bool) -> Bool {
+        isCompactWidth && !isSearching && hasSubfolders
+    }
+}
+
 extension Folder {
     /// Navigation and reordering share the List's selection identifier type.
     var sidebarScope: NoteScope { .folder(id) }
@@ -39,6 +47,28 @@ extension Folder {
     var activeNoteCount: Int {
         guard !isDeleted, modelContext != nil else { return 0 }
         return (notes ?? []).filter { !$0.isDeleted && $0.modelContext != nil && $0.deletedAt == nil }.count
+    }
+
+    /// The subfolders the note list shows above the notes when it is open on a folder: that folder's active children, in
+    /// manual order. Nothing for any other place, a leaf, or a folder that is gone.
+    static func subfolders(for scope: NoteScope, in folders: [Folder]) -> [Folder] {
+        guard case .folder(let id) = scope,
+              let folder = folders.first(where: { $0.id == id && !$0.isDeleted && $0.modelContext != nil }) else { return [] }
+        return folder.childNodes ?? []
+    }
+
+    /// The folders the sidebar opens when this one is selected, so it is visible and its subfolders show under it: its
+    /// ancestors, and itself when it has subfolders. Cycle-safe, because sync could in theory deliver a cycle.
+    var idsToOpenInSidebar: [UUID] {
+        guard !isDeleted, modelContext != nil else { return [] }
+        var ids: [UUID] = hasActiveSubfolders ? [id] : []
+        var visited: Set<UUID> = [id]
+        var ancestor = parent
+        while let folder = ancestor, !folder.isDeleted, folder.modelContext != nil, visited.insert(folder.id).inserted {
+            ids.append(folder.id)
+            ancestor = folder.parent
+        }
+        return ids
     }
 
     /// For example "Work / Projects". Cycle-safe, because sync could in theory deliver a cycle.

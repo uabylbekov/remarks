@@ -12,6 +12,14 @@ import RemarksCore
 struct NoteListView: View {
     let scope: NoteScope
     @Binding var selectedNoteID: UUID?
+    /// Whether this list closes the open note when the note is not in it. Lists stacked under another one leave that to the
+    /// one on top, which shows the place the note is opened from.
+    var reconcilesSelection = true
+    /// Whether the open folder's subfolders are listed above its notes. The window decides: one column wide, the list
+    /// leads into them; wider, the sidebar tree beside it shows them. This view's own size class is not the window's.
+    var listsSubfolders = false
+    /// The content column owns folder pushes; note selection belongs to the split view.
+    var folderPath: Binding<[FolderLink]>?
     var onWillCreateNote: () -> Void = {}
     var onCreatedNote: (UUID) -> Void = { _ in }
 
@@ -28,6 +36,13 @@ struct NoteListView: View {
 
     private var liveTags: [Tag] {
         tags.filter { !$0.isDeleted && $0.modelContext != nil }
+    }
+
+    /// The subfolders of the open folder, as plain values so a deleted folder never faults a row while it animates away.
+    private var subfolderItems: [SubfolderItem] {
+        Folder.subfolders(for: scope, in: liveFolders).map {
+            SubfolderItem(id: $0.id, name: $0.displayName, noteCount: $0.activeNoteCount)
+        }
     }
 
     private var isSearching: Bool {
@@ -92,6 +107,8 @@ struct NoteListView: View {
         NoteResultsList(
             scope: scope,
             selectedNoteID: $selectedNoteID,
+            reconcilesSelection: reconcilesSelection,
+            listsSubfolders: listsSubfolders,
             title: title,
             hasDeletedFolders: liveFolders.contains { $0.deletedAt != nil },
             searchField: searchField,
@@ -102,9 +119,40 @@ struct NoteListView: View {
             showsSearchScopes: showsSearchScopes,
             widenedToAllNotes: searchEverywhere && isSearching,
             onWillCreateNote: onWillCreateNote,
-            onCreatedNote: onCreatedNote
+            onCreatedNote: onCreatedNote,
+            subfolders: subfolderItems,
+            folderPath: folderPath
         )
         .onChange(of: scope) { clearSearch() }
+    }
+
+}
+
+/// A subfolder listed above the notes of the folder that is open.
+private struct SubfolderItem: Identifiable, Equatable {
+    let id: UUID
+    let name: String
+    let noteCount: Int
+}
+
+/// One subfolder row: choosing it pushes that folder onto the content column's navigation stack.
+private struct SubfolderRow: View {
+    let item: SubfolderItem
+    let folderPath: Binding<[FolderLink]>?
+
+    var body: some View {
+        // A NavigationLink here also activates the split view's note selection with the folder's UUID.
+        Button {
+            folderPath?.wrappedValue.append(FolderLink(id: item.id))
+        } label: {
+            Label { Text(verbatim: item.name) } icon: { Image(systemName: "folder") }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .badge(item.noteCount)
+        .selectionDisabled()
+        .disabled(folderPath == nil)
     }
 }
 
@@ -122,6 +170,8 @@ private struct NoteRowItem: Identifiable {
 private struct NoteResultsList: View {
     let scope: NoteScope
     @Binding var selectedNoteID: UUID?
+    let reconcilesSelection: Bool
+    let listsSubfolders: Bool
     let title: Text
     let hasDeletedFolders: Bool
     let searchField: Binding<String>
@@ -133,9 +183,12 @@ private struct NoteResultsList: View {
     let showsSearchScopes: Bool
     let onWillCreateNote: () -> Void
     let onCreatedNote: (UUID) -> Void
+    let subfolders: [SubfolderItem]
+    let folderPath: Binding<[FolderLink]>?
 
     @Environment(\.modelContext) private var context
     @Environment(\.calendar) private var calendar
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query private var pinned: [Note]
     @Query private var unpinned: [Note]
     @Query private var untitled: [Note]
@@ -146,7 +199,6 @@ private struct NoteResultsList: View {
     @State private var now = Date.now
     #if os(macOS)
     @State private var deleteForeverNoteID: UUID?
-    @State private var settledScope: NoteScope?
     #endif
 
     private var library: Library { Library(context: context) }
@@ -166,6 +218,8 @@ private struct NoteResultsList: View {
     init(
         scope: NoteScope,
         selectedNoteID: Binding<UUID?>,
+        reconcilesSelection: Bool,
+        listsSubfolders: Bool,
         title: Text,
         hasDeletedFolders: Bool,
         searchField: Binding<String>,
@@ -176,10 +230,14 @@ private struct NoteResultsList: View {
         showsSearchScopes: Bool,
         widenedToAllNotes: Bool,
         onWillCreateNote: @escaping () -> Void,
-        onCreatedNote: @escaping (UUID) -> Void
+        onCreatedNote: @escaping (UUID) -> Void,
+        subfolders: [SubfolderItem],
+        folderPath: Binding<[FolderLink]>?
     ) {
         self.scope = scope
         self._selectedNoteID = selectedNoteID
+        self.reconcilesSelection = reconcilesSelection
+        self.listsSubfolders = listsSubfolders
         self.title = title
         self.hasDeletedFolders = hasDeletedFolders
         self.searchField = searchField
@@ -190,10 +248,20 @@ private struct NoteResultsList: View {
         self.showsSearchScopes = showsSearchScopes
         self.onWillCreateNote = onWillCreateNote
         self.onCreatedNote = onCreatedNote
+        self.subfolders = subfolders
+        self.folderPath = folderPath
         // The rows only need titles, previews, and dates. A search also reads the bodies.
         _pinned = Query(scope.fetchDescriptor(isPinned: true, widenedToAllNotes: widenedToAllNotes, includesBody: isSearching))
         _unpinned = Query(scope.fetchDescriptor(isPinned: false, widenedToAllNotes: widenedToAllNotes, includesBody: isSearching))
         _untitled = Query(filter: scope.untitledPredicate)
+    }
+
+    private var showsSubfolders: Bool {
+        SubfolderListing.isShown(
+            isCompactWidth: listsSubfolders,
+            isSearching: isSearching,
+            hasSubfolders: !subfolders.isEmpty
+        )
     }
 
     /// Whether this scope already has an empty note, disabling New Note as in Apple Notes.
@@ -231,9 +299,9 @@ private struct NoteResultsList: View {
             .task {
                 for await _ in NotificationCenter.default.notifications(named: .NSCalendarDayChanged) { now = .now }
             }
-            .onChange(of: isSelectedNotePresent, initial: true) {
+            .onChange(of: isSelectedNotePresent || !reconcilesSelection, initial: true) {
                 // A note that left the list (trashed, moved, no longer matching) cannot stay selected.
-                if !isSelectedNotePresent {
+                if !isSelectedNotePresent && reconcilesSelection {
                     selectedNoteID = nil
                 }
             }
@@ -266,9 +334,25 @@ private struct NoteResultsList: View {
                     .selectionDisabled()
             }
 
+            #if os(iOS)
+            if showsSubfolders {
+                headedSection(Label("Folders", systemImage: "folder")) {
+                    ForEach(subfolders) { SubfolderRow(item: $0, folderPath: folderPath) }
+                }
+            }
+            #endif
+
             if isSearching {
                 // Ranked matches, not grouped: the order says how well each note matches.
+                #if os(iOS)
+                // A section with a heading like every other group in this list: the heading is what spaces the card below
+                // the search scopes, and it says how many notes matched.
+                headedSection(Text("^[\(results.count) note](inflect: true)")) {
+                    ForEach(rowItems(for: results)) { row($0, now: now) }
+                }
+                #else
                 ForEach(rowItems(for: results)) { row($0, now: now) }
+                #endif
             } else {
                 #if os(macOS)
                 ForEach(groupedRows(pinned: pinned, unpinned: unpinned, now: now)) { entry in
@@ -296,20 +380,28 @@ private struct NoteResultsList: View {
             }
         }
         #if os(macOS)
-        .animation(!isSearching && settledScope == scope ? .default : nil, value: loaded.map(\.id))
-        .task(id: scope) {
-            await Task.yield()
-            settledScope = scope
+        // AppKit's SwiftUI-backed `NSTableView` can leave `ListTableRowView` frames permanently
+        // out of sync with `table.rect(ofRow:)` when mixed-height grouped rows update inside an
+        // animated transaction (including `withAnimation` around SwiftData edits).
+        .transaction { transaction in
+            transaction.disablesAnimations = true
+            transaction.animation = nil
         }
         #else
-        .animation(!isSearching ? .default : nil, value: loaded.map(\.id))
+        // Set, not left to the container: a list pushed onto a navigation stack resolves to the grouped style on its own,
+        // so the list that opened the folder would differ from the ones pushed after it. Cards, like the sidebar.
+        .listStyle(.insetGrouped)
         #endif
         .navigationTitle(title)
         #if os(macOS)
         // As in Apple Notes, the title carries the number of notes under it.
         .navigationSubtitle(Text("^[\(results.count) note](inflect: true)"))
         #endif
+        #if os(iOS)
+        .searchable(text: searchField, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search notes")
+        #else
         .searchable(text: searchField, prompt: "Search notes")
+        #endif
         #if os(iOS)
         .searchPresentationToolbarBehavior(.avoidHidingContent)
         #endif
@@ -329,8 +421,10 @@ private struct NoteResultsList: View {
                             Button("Delete Forever", role: .destructive) {
                                 selectedNoteID = nil
                                 do {
-                                    _ = try library.emptyTrash()
-                                    try context.save()
+                                    try withAnimation(reduceMotion ? nil : .default) {
+                                        _ = try library.emptyTrash()
+                                        try context.save()
+                                    }
                                 } catch {
                                     context.rollback()
                                     errorMessage = error.localizedDescription
@@ -351,7 +445,6 @@ private struct NoteResultsList: View {
                 #endif
             }
             #if os(iOS)
-            DefaultToolbarItem(kind: .search, placement: .bottomBar)
             ToolbarSpacer(.flexible, placement: .bottomBar)
             if scope != .trash {
                 ToolbarItem(placement: .bottomBar) {
@@ -362,7 +455,7 @@ private struct NoteResultsList: View {
             }
             #endif
         }
-        .overlay { NoteListEmptyState(isEmpty: results.isEmpty, isSearching: isSearching, searchText: searchText, scope: scope) }
+        .overlay { NoteListEmptyState(isEmpty: results.isEmpty && !showsSubfolders, isSearching: isSearching, searchText: searchText, scope: scope) }
         .newTagPrompt(for: $tagTarget)
         .noteExport(for: $exportRequest)
         .alert("Unable to Complete Action", item: $errorMessage) { _ in
@@ -399,6 +492,24 @@ private struct NoteResultsList: View {
         #endif
     }
 
+    /// Groups `unpinned` notes by calendar bucket while keeping every heading unique even if a transient
+    /// SwiftData update briefly delivers rows out of date order.
+    private func dateGroups(for unpinned: [Note], now: Date) -> [(group: NoteDateGroup, items: [NoteRowItem])] {
+        var groups: [(group: NoteDateGroup, items: [NoteRowItem])] = []
+        var indexByGroup: [NoteDateGroup: Int] = [:]
+        for run in NoteDateGroup.runs(of: unpinned, date: { scope.sortDate(for: $0) }, now: now, calendar: calendar) {
+            let items = rowItems(for: Array(unpinned[run.range]))
+            guard !items.isEmpty else { continue }
+            if let existingIndex = indexByGroup[run.group] {
+                groups[existingIndex].items.append(contentsOf: items)
+            } else {
+                indexByGroup[run.group] = groups.count
+                groups.append((run.group, items))
+            }
+        }
+        return groups
+    }
+
     #if os(macOS)
     /// A single collection gives List each heading and note its own stable row identity.
     private func groupedRows(pinned: [Note], unpinned: [Note], now: Date) -> [GroupedNoteRow] {
@@ -407,27 +518,21 @@ private struct NoteResultsList: View {
             rows.append(.heading(.pinned))
             rows.append(contentsOf: rowItems(for: pinned).map(GroupedNoteRow.note))
         }
-        for run in NoteDateGroup.runs(of: unpinned, date: { scope.sortDate(for: $0) }, now: now, calendar: calendar) {
-            rows.append(.heading(.date(run.group)))
-            rows.append(contentsOf: rowItems(for: Array(unpinned[run.range])).map(GroupedNoteRow.note))
+        for entry in dateGroups(for: unpinned, now: now) {
+            rows.append(.heading(.date(entry.group)))
+            rows.append(contentsOf: entry.items.map(GroupedNoteRow.note))
         }
         return rows
     }
     #endif
 
     #if !os(macOS)
-    /// One section per date heading. The notes arrive newest first, so each heading takes a run of neighbors.
+    /// One section per date heading.
     @ViewBuilder
     private func dateSections(for unpinned: [Note], now: Date) -> some View {
-        let runs: [NoteDateGroup.Run] = NoteDateGroup.runs(
-            of: unpinned,
-            date: { scope.sortDate(for: $0) },
-            now: now,
-            calendar: calendar
-        )
-        ForEach(runs, id: \.group) { run in
-            headedSection(run.group.title(calendar: calendar)) {
-                ForEach(rowItems(for: Array(unpinned[run.range]))) { row($0, now: now) }
+        ForEach(dateGroups(for: unpinned, now: now), id: \.group) { entry in
+            headedSection(entry.group.title(calendar: calendar)) {
+                ForEach(entry.items) { row($0, now: now) }
             }
         }
     }
@@ -806,10 +911,10 @@ private struct NoteListRow: View {
             )
         }
         // Dragged onto a folder, tag, or Recently Deleted in the sidebar. A deleted note cannot be filed, so it is not dragged.
-        .modifier(DragsNote(id: item.id, isEnabled: !isTrashed))
+        .modifier(DragsNote(id: item.id, title: isLive ? note.title : "", isEnabled: isLive && !isTrashed))
         .swipeActions(edge: .leading) {
             if isTrashed {
-                Button("Restore", systemImage: "arrow.uturn.backward") { onRestore(note) }
+                Button("Restore", systemImage: "arrow.up.bin") { onRestore(note) }
                     .labelStyle(.iconOnly)
             } else if isLive {
                 Button(note.isPinned ? "Unpin" : "Pin", systemImage: note.isPinned ? "pin.slash" : "pin") {
@@ -851,14 +956,45 @@ private struct NoteListRow: View {
 /// Makes a row draggable as a note reference, unless it is switched off.
 private struct DragsNote: ViewModifier {
     let id: UUID
+    let title: String
     let isEnabled: Bool
 
     func body(content: Content) -> some View {
         if isEnabled {
-            content.draggable(NoteReference(id: id))
+            content.draggable(NoteReference(id: id)) {
+                NoteDragPreview(title: title)
+            }
         } else {
             content
         }
+    }
+}
+
+/// A compact drag badge so dragging a note over the sidebar does not obscure neighboring folders.
+struct NoteDragPreview: View {
+    let title: String
+
+    var body: some View {
+        Label {
+            if title.isEmpty {
+                Text("New Note")
+            } else {
+                Text(verbatim: title)
+            }
+        } icon: {
+            Image(systemName: "note.text")
+                .foregroundStyle(.secondary)
+        }
+        .font(.callout.weight(.medium))
+        .lineLimit(1)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.background, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(.separator)
+        }
+        .frame(maxWidth: 180)
     }
 }
 

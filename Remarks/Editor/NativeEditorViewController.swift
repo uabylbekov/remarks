@@ -44,6 +44,10 @@ final class NativeEditorViewController: UIViewController {
             keyboardTrackingView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             keyboardTrackingView.widthAnchor.constraint(equalToConstant: 0),
         ])
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(keyboardWillShow(_:)), name: UIResponder.keyboardWillShowNotification, object: nil)
+        center.addObserver(self, selector: #selector(keyboardDidShow(_:)), name: UIResponder.keyboardDidShowNotification, object: nil)
+        center.addObserver(self, selector: #selector(keyboardWillHide(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
     }
 
     /// Raises the keyboard once the screen has finished appearing. The keyboard and its bar are glass, so raising them
@@ -57,6 +61,10 @@ final class NativeEditorViewController: UIViewController {
     }
 
     private var focusesOnAppearance = false
+    /// `UIKeyboardLayoutGuide` can keep reporting the accessory bar's height after dismissal begins (and even after
+    /// it ends), which snaps the bottom inset down after the animation. Once `keyboardWillHide` fires, treat
+    /// keyboard overlap as zero and animate to `endOfNoteSpace` with the keyboard's own curve.
+    private var isKeyboardHidden = false
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
@@ -67,7 +75,71 @@ final class NativeEditorViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        updateKeyboardScrollSpace(overlap: max(0, view.bounds.maxY - view.keyboardLayoutGuide.layoutFrame.minY))
+        let overlap = isKeyboardHidden ? 0 : max(0, view.bounds.maxY - view.keyboardLayoutGuide.layoutFrame.minY)
+        updateKeyboardScrollSpace(overlap: overlap)
+    }
+
+    @objc private func keyboardWillShow(_ notification: Notification) {
+        guard isRelevantKeyboardNotification(notification) else { return }
+        isKeyboardHidden = false
+        let overlap = max(
+            keyboardOverlap(from: notification),
+            max(0, view.bounds.maxY - view.keyboardLayoutGuide.layoutFrame.minY)
+        )
+        animateKeyboardScrollSpace(overlap: overlap, notification: notification)
+    }
+
+    @objc private func keyboardDidShow(_ notification: Notification) {
+        guard isRelevantKeyboardNotification(notification) else { return }
+        isKeyboardHidden = false
+        let overlap = max(
+            keyboardOverlap(from: notification),
+            max(0, view.bounds.maxY - view.keyboardLayoutGuide.layoutFrame.minY)
+        )
+        updateKeyboardScrollSpace(overlap: overlap)
+    }
+
+    @objc private func keyboardWillHide(_ notification: Notification) {
+        guard isRelevantKeyboardNotification(notification) else { return }
+        isKeyboardHidden = true
+        animateKeyboardScrollSpace(overlap: 0, notification: notification)
+    }
+
+    private func isRelevantKeyboardNotification(_ notification: Notification) -> Bool {
+        guard let window = view.window else { return false }
+        if let screen = notification.object as? UIScreen,
+           let windowScreen = window.windowScene?.screen,
+           screen !== windowScreen {
+            return false
+        }
+        return (notification.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool) ?? true
+    }
+
+    private func keyboardOverlap(from notification: Notification) -> CGFloat {
+        guard let frameEnd = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue,
+              let screenSpace = (notification.object as? UIScreen ?? view.window?.windowScene?.screen)?.coordinateSpace
+        else { return 0 }
+        let localEnd = screenSpace.convert(frameEnd, to: view)
+        let intersection = view.bounds.intersection(localEnd)
+        guard !intersection.isNull, localEnd.maxY >= view.bounds.maxY - 1 else { return 0 }
+        return max(0, view.bounds.maxY - intersection.minY)
+    }
+
+    private func animateKeyboardScrollSpace(overlap: CGFloat, notification: Notification) {
+        let duration = (notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0
+        let curveRaw = (notification.userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.intValue
+            ?? UIView.AnimationCurve.easeInOut.rawValue
+        guard duration > 0 else {
+            updateKeyboardScrollSpace(overlap: overlap)
+            return
+        }
+        let options: UIView.AnimationOptions = [
+            UIView.AnimationOptions(rawValue: UInt(curveRaw) << 16),
+            .beginFromCurrentState,
+        ]
+        UIView.animate(withDuration: duration, delay: 0, options: options) {
+            self.updateKeyboardScrollSpace(overlap: overlap)
+        }
     }
 
     static let endOfNoteSpace: CGFloat = 120

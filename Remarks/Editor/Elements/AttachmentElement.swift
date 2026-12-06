@@ -22,17 +22,36 @@ struct AttachmentElement: MarkdownElement {
         let full = NSRange(location: 0, length: paragraph.length)
         let display = services.attachmentProvider?(attachment.id)
 
+        let resolvedPixelSize: CGSize
+        if let display, display.pixelSize.width > 0, display.pixelSize.height > 0 {
+            resolvedPixelSize = display.pixelSize
+        } else if let image = display?.image {
+            resolvedPixelSize = CGSize(width: CGFloat(image.width), height: CGFloat(image.height))
+        } else {
+            resolvedPixelSize = .zero
+        }
+        let layoutDisplay = display.map {
+            AttachmentDisplay(
+                id: $0.id,
+                isImage: $0.isImage,
+                fileName: $0.fileName,
+                byteCount: $0.byteCount,
+                pixelSize: resolvedPixelSize,
+                image: nil,
+                hasData: $0.hasData
+            )
+        }
+
         var height = AttachmentFragment.chipHeight
-        if attachment.isImage, let display, display.isImage, display.pixelSize.height > 0 {
-            height = Self.reservedImageHeight(forPixelSize: display.pixelSize)
+        if attachment.isImage, let layoutDisplay, layoutDisplay.isImage, resolvedPixelSize.height > 0 {
+            height = Self.reservedImageHeight(forPixelSize: resolvedPixelSize)
         }
         // A picture that has not arrived yet is a chip, so the card, the line, and the caret all measure the same.
 
         let area = CGSize(width: max(0, services.textContainerWidth - 2 * services.linePadding), height: height)
-        let displaySize = AttachmentFragment.displaySize(in: area, display: display)
+        let displaySize = AttachmentFragment.displaySize(in: area, display: layoutDisplay)
         let style = NSMutableParagraphStyle()
-        style.minimumLineHeight = displaySize.height
-        style.maximumLineHeight = displaySize.height
+        // Leave line height unset (0) so TextKit 2 derives line height synchronously from `DynamicBoundsAttachment` on resize.
         style.paragraphSpacing = 4
         style.paragraphSpacingBefore = 4
         // One line only, so a long link never makes the line taller.
@@ -45,7 +64,10 @@ struct AttachmentElement: MarkdownElement {
         // replacing one UTF-16 character preserves every source offset and the stored Markdown.
         paragraph.addAttributes([.foregroundColor: EditorColor.clear,
                                  .font: EditorFont.systemFont(ofSize: 0.01)], range: full)
-        let placeholder = AttachmentDrawing.placeholder(size: displaySize)
+        let placeholder = AttachmentDrawing.placeholder(size: displaySize) { containerWidth, padding in
+            let currentArea = CGSize(width: max(0, containerWidth - 2 * padding), height: height)
+            return AttachmentFragment.displaySize(in: currentArea, display: layoutDisplay)
+        }
         paragraph.replaceCharacters(in: NSRange(location: 0, length: 1), with: "\u{FFFC}")
         paragraph.addAttribute(.attachment, value: placeholder, range: NSRange(location: 0, length: 1))
         return true

@@ -33,12 +33,17 @@ struct TableElement: MarkdownElement {
             .foregroundColor: EditorColor.clear,
         ], range: full)
         if isFirst, paragraph.length > 0 {
+            let gutter = LivePreviewController.tableGutter
             let width = TableGridView.width(for: table, in: services.textContainerWidth,
-                                            padding: services.linePadding, gutter: LivePreviewController.tableGutter)
+                                            padding: services.linePadding, gutter: gutter)
             let anchor = NSRange(location: 0, length: 1)
             paragraph.replaceCharacters(in: anchor, with: "\u{FFFC}")
-            let size = CGSize(width: width + LivePreviewController.tableGutter, height: height)
-            paragraph.addAttribute(.attachment, value: AttachmentDrawing.placeholder(size: size), range: anchor)
+            let size = CGSize(width: width + gutter, height: height)
+            let placeholder = AttachmentDrawing.placeholder(size: size) { containerWidth, padding in
+                let currentWidth = TableGridView.width(for: table, in: containerWidth, padding: padding, gutter: gutter)
+                return CGSize(width: currentWidth + gutter, height: height)
+            }
+            paragraph.addAttribute(.attachment, value: placeholder, range: anchor)
         }
     }
 

@@ -4,6 +4,7 @@ import Foundation
 import SwiftData
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import RemarksCore
 @testable import Remarks
 
@@ -211,6 +212,87 @@ struct NoteListQueryTests {
         window.contentView = nil
     }
 
+    // MARK: Subfolders in the note list
+
+    @Test("The note list's subfolders are the active children of the open folder, in manual order, and none anywhere else")
+    func subfoldersForTheOpenFolder() throws {
+        let container = try NotesStore.makeContainer(inMemory: true)
+        let library = Library(context: container.mainContext)
+        let parent = try library.createFolder(named: "Parent")
+        let second = try library.createFolder(named: "Second", in: parent)
+        let first = try library.createFolder(named: "First", in: parent)
+        let gone = try library.createFolder(named: "Gone", in: parent)
+        let other = try library.createFolder(named: "Other")
+        library.trash(gone)
+        try container.mainContext.save()
+        // Manual order: the order the folders were created in, then moved by sortIndex.
+        first.sortIndex = second.sortIndex - 1
+        let all = try container.mainContext.fetch(FetchDescriptor<Folder>())
+
+        #expect(Folder.subfolders(for: .folder(parent.id), in: all).map(\.name) == ["First", "Second"])
+        #expect(Folder.subfolders(for: .folder(other.id), in: all).isEmpty, "A leaf folder has none")
+        #expect(Folder.subfolders(for: .all, in: all).isEmpty)
+        #expect(Folder.subfolders(for: .unfiled, in: all).isEmpty)
+        #expect(Folder.subfolders(for: .trash, in: all).isEmpty)
+        #expect(Folder.subfolders(for: .folder(UUID()), in: all).isEmpty, "A folder that is gone has none")
+    }
+
+    @Test("The note list lists subfolders only where the sidebar tree is not beside it, and not while searching")
+    func theListShowsSubfoldersOnlyInOneColumnLayouts() {
+        // Compact width (iPhone, a narrow iPad window): the sidebar is a screen of its own, so the list leads into subfolders.
+        #expect(SubfolderListing.isShown(isCompactWidth: true, isSearching: false, hasSubfolders: true))
+        #expect(!SubfolderListing.isShown(isCompactWidth: true, isSearching: false, hasSubfolders: false))
+        #expect(!SubfolderListing.isShown(isCompactWidth: true, isSearching: true, hasSubfolders: true), "Search results are notes only")
+        // Regular width (Mac, iPad): the sidebar tree beside the list already shows them.
+        #expect(!SubfolderListing.isShown(isCompactWidth: false, isSearching: false, hasSubfolders: true))
+    }
+
+    @Test("Where the sidebar tree shows them, a folder with subfolders lists only its notes")
+    func theListHasNoFoldersSectionBesideTheSidebar() async throws {
+        func rows(withSubfolder: Bool) async throws -> [Int] {
+            let container = try NotesStore.makeContainer(inMemory: true)
+            let library = Library(context: container.mainContext)
+            let parent = try library.createFolder(named: "Parent")
+            if withSubfolder { _ = try library.createFolder(named: "Child", in: parent) }
+            library.createNote(body: "Inside\ntext", in: parent)
+            try container.mainContext.save()
+            let host = NSHostingView(rootView: NavigationStack { NoteListView(scope: .folder(parent.id), selectedNoteID: .constant(nil)) }.modelContainer(container))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host
+            host.frame = NSRect(x: 0, y: 0, width: 400, height: 600)
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(600))
+            host.layoutSubtreeIfNeeded()
+            let counts = tableRows(in: host)
+            window.contentView = nil
+            return counts
+        }
+        // A date heading and the note, with or without a subfolder.
+        #expect(try await rows(withSubfolder: true).contains(2))
+        #expect(try await rows(withSubfolder: true) == (try await rows(withSubfolder: false)))
+    }
+
+    @Test("Selecting a folder opens its ancestors in the sidebar, and itself when it has subfolders")
+    func selectingAFolderOpensItAndItsAncestorsInTheSidebar() throws {
+        let container = try NotesStore.makeContainer(inMemory: true)
+        let library = Library(context: container.mainContext)
+        let top = try library.createFolder(named: "Top")
+        let middle = try library.createFolder(named: "Middle", in: top)
+        let leaf = try library.createFolder(named: "Leaf", in: middle)
+        let loner = try library.createFolder(named: "Loner")
+        try container.mainContext.save()
+
+        // A parent opens itself, so its subfolders show under it, and its own ancestors, so it can be seen.
+        #expect(Set(top.idsToOpenInSidebar) == [top.id])
+        #expect(Set(middle.idsToOpenInSidebar) == [middle.id, top.id])
+        // A leaf has no subfolders to show, so only its ancestors open.
+        #expect(Set(leaf.idsToOpenInSidebar) == [middle.id, top.id])
+        #expect(loner.idsToOpenInSidebar.isEmpty)
+        // A subfolder that is in the trash is not shown, so it does not make its parent open.
+        library.trash(leaf)
+        #expect(Set(middle.idsToOpenInSidebar) == [top.id])
+    }
+
     /// The list as the window uses it: one list view that is told another place when the sidebar selection changes.
     private struct ListFollowingPlace: View {
         let place: Place
@@ -244,6 +326,108 @@ struct NoteListQueryTests {
         host.layoutSubtreeIfNeeded()
         #expect(tableRows(in: host).contains(4), "Recently Deleted after All Notes: \(tableRows(in: host))")
         window.contentView = nil
+    }
+
+    /// Updating notes across date groups while scrolled (and under explicit `withAnimation` blocks
+    /// as used when settling or creating drafts) must never freeze `NSTableRowView` frames out of
+    /// sync with their table row rects or leave rows overlapping.
+    @Test func scrolledGroupedRowsStayAlignedThroughConsecutiveUpdates() async throws {
+        let container = try NotesStore.makeContainer(inMemory: true)
+        let context = container.mainContext
+        let library = Library(context: context)
+        let coding = try library.createFolder(named: "Coding")
+        let remarks = try library.createFolder(named: "Remarks")
+
+        let now = Date.now
+        let calendar = Calendar.current
+        var todayNotes: [Note] = []
+        for index in 0..<5 {
+            let date = try #require(calendar.date(byAdding: .hour, value: -(index + 1), to: now))
+            todayNotes.append(library.createNote(body: "# Today \(index)\nBody \(index)", in: coding, now: date))
+        }
+        let weekNote = library.createNote(
+            body: "# Coding Week\nDetail",
+            in: coding,
+            now: try #require(calendar.date(byAdding: .day, value: -4, to: now))
+        )
+        let bugNote = library.createNote(
+            body: "# Bugs and improvements\nTable has indents",
+            in: remarks,
+            now: try #require(calendar.date(byAdding: .day, value: -9, to: now))
+        )
+        for index in 0..<6 {
+            let date = try #require(calendar.date(byAdding: .day, value: -(12 + index), to: now))
+            library.createNote(body: "# Older \(index)\nMore text", in: remarks, now: date)
+        }
+        try context.save()
+
+        let open = OpenNote()
+        open.id = bugNote.id
+        let host = NSHostingView(rootView: ListWithOpenNote(open: open).modelContainer(container))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 340),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.frame = NSRect(x: 0, y: 0, width: 320, height: 340)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(500))
+
+        let table = try #require(allTables(in: host).first)
+        if let clipView = table.enclosingScrollView?.contentView {
+            clipView.scroll(to: NSPoint(x: 0, y: 200))
+            table.enclosingScrollView?.reflectScrolledClipView(clipView)
+        }
+        try await Task.sleep(for: .milliseconds(200))
+
+        // Consecutive saves moving notes into Today and removing the Previous 7 Days heading
+        // previously triggered overlapping ListTableRowView frames when List animated on macOS.
+        todayNotes[2].setBody("# Today 2\nUpdated", now: .now)
+        try context.save()
+        try await Task.sleep(for: .milliseconds(10))
+        todayNotes[3].setBody("# Today 3\nUpdated", now: .now)
+        try context.save()
+        try await Task.sleep(for: .milliseconds(10))
+        weekNote.setBody("# Coding Week\nUpdated", now: .now)
+        try context.save()
+        try await Task.sleep(for: .milliseconds(600))
+        host.layoutSubtreeIfNeeded()
+
+        // Explicit `withAnimation` draft insert/delete while scrolled must also keep rows aligned.
+        let draft = withAnimation { library.createNote(body: "", in: nil) }
+        try context.save()
+        try await Task.sleep(for: .milliseconds(20))
+        withAnimation {
+            context.delete(draft)
+            try? context.save()
+        }
+        try await Task.sleep(for: .milliseconds(400))
+        host.layoutSubtreeIfNeeded()
+
+        for row in 0..<table.numberOfRows {
+            let expectedRect = table.rect(ofRow: row)
+            if let rowView = table.rowView(atRow: row, makeIfNecessary: false) {
+                #expect(
+                    abs(rowView.frame.minY - expectedRect.minY) <= 0.5 &&
+                    abs(rowView.frame.height - expectedRect.height) <= 0.5,
+                    "Row \(row) frame \(rowView.frame) drifted from expected rect \(expectedRect)"
+                )
+            }
+        }
+
+        let visibleRowViews = table.subviews
+            .compactMap { $0 as? NSTableRowView }
+            .filter { !$0.isHidden }
+            .sorted { $0.frame.minY < $1.frame.minY }
+        for index in 0..<max(0, visibleRowViews.count - 1) {
+            #expect(
+                visibleRowViews[index].frame.maxY <= visibleRowViews[index + 1].frame.minY + 0.5,
+                "Rows overlapped: \(visibleRowViews[index].frame) vs \(visibleRowViews[index + 1].frame)"
+            )
+        }
     }
 
     private func allTables(in view: NSView) -> [NSTableView] {
@@ -477,6 +661,333 @@ struct NoteListQueryTests {
         let descriptor = NoteScope.trash.fetchDescriptor(isPinned: false, includesBody: includesBody)
         let titles = try await titlesLoaded(by: descriptor, in: container)
         #expect(titles.sorted() == ["Also gone", "Gone"], "includesBody: \(includesBody)")
+    }
+}
+
+@MainActor
+@Suite("Sidebar drag and drop")
+struct SidebarDragAndDropTests {
+    @MainActor
+    private final class NoteDragInfo: NSObject, NSDraggingInfo {
+        let draggingPasteboard: NSPasteboard
+        let draggingLocation: NSPoint
+        let draggingDestinationWindow: NSWindow?
+
+        @MainActor
+        init(pasteboard: NSPasteboard, location: NSPoint, window: NSWindow) {
+            self.draggingPasteboard = pasteboard
+            self.draggingLocation = location
+            self.draggingDestinationWindow = window
+        }
+
+        var draggingSourceOperationMask: NSDragOperation { .copy }
+        var draggedImage: NSImage? { nil }
+        var draggedImageLocation: NSPoint { .zero }
+        var draggingSource: Any? { nil }
+        var draggingSequenceNumber: Int { 1 }
+        func slideDraggedImage(to screenPoint: NSPoint) {}
+        override func namesOfPromisedFilesDropped(atDestination dropDestination: URL) -> [String]? { nil }
+        var animatesToDestination: Bool {
+            get { false }
+            set {}
+        }
+        var numberOfValidItemsForDrop: Int {
+            get { 1 }
+            set {}
+        }
+        var draggingFormation: NSDraggingFormation {
+            get { .default }
+            set {}
+        }
+        var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+        func resetSpringLoading() {}
+        func enumerateDraggingItems(
+            options enumOpts: NSDraggingItemEnumerationOptions,
+            for view: NSView?,
+            classes classArray: [AnyClass],
+            searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+            using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+        ) {
+            let items = draggingPasteboard.pasteboardItems ?? []
+            var stop = ObjCBool(false)
+            for (index, item) in items.enumerated() {
+                if classArray.isEmpty || classArray.contains(where: { item.isKind(of: $0) }) {
+                    let draggingItem = NSDraggingItem(pasteboardWriter: item)
+                    draggingItem.draggingFrame = NSRect(origin: draggingLocation, size: NSSize(width: 40, height: 24))
+                    block(draggingItem, index, &stop)
+                    if stop.boolValue { break }
+                }
+            }
+        }
+    }
+
+    private func allTables(in view: NSView) -> [NSTableView] {
+        var tables: [NSTableView] = []
+        func walk(_ view: NSView) {
+            if let table = view as? NSTableView { tables.append(table) }
+            view.subviews.forEach(walk)
+        }
+        walk(view)
+        return tables
+    }
+
+    private func draggingDestinationViews(in view: NSView) -> [NSView] {
+        var found: [NSView] = []
+        func walk(_ current: NSView) {
+            if String(describing: type(of: current)) == "_PlatformDraggingDestinationView" {
+                found.append(current)
+            }
+            current.subviews.forEach(walk)
+        }
+        walk(view)
+        return found
+    }
+
+    private func makeNotePasteboard(for noteID: UUID) throws -> NSPasteboard {
+        let pasteboard = NSPasteboard.withUniqueName()
+        let data = try JSONEncoder().encode(NoteReference(id: noteID))
+        let item = NSPasteboardItem()
+        item.setData(data, forType: NSPasteboard.PasteboardType(UTType.noteReference.identifier))
+        pasteboard.writeObjects([item])
+        return pasteboard
+    }
+
+    private func performDrop(
+        of noteID: UUID,
+        on rowView: NSTableRowView,
+        atLocalY y: CGFloat,
+        in window: NSWindow
+    ) throws -> Bool {
+        let localPoint = NSPoint(x: rowView.bounds.midX, y: y)
+        let destinations = draggingDestinationViews(in: rowView).filter {
+            let rectInRow = $0.convert($0.bounds, to: rowView)
+            return rectInRow.contains(localPoint)
+        }
+        let target = try #require(destinations.first, "No dragging destination at y=\(y) in \(rowView.bounds)")
+
+        let windowPoint = rowView.convert(localPoint, to: nil)
+        let pasteboard = try makeNotePasteboard(for: noteID)
+        defer { pasteboard.releaseGlobally() }
+        let info = NoteDragInfo(pasteboard: pasteboard, location: windowPoint, window: window)
+
+        let operation = target.draggingEntered(info)
+        guard !operation.isEmpty else {
+            Issue.record("draggingEntered returned empty for note reference at y=\(y)")
+            return false
+        }
+        _ = target.draggingUpdated(info)
+        guard target.prepareForDragOperation(info) else {
+            Issue.record("prepareForDragOperation returned false")
+            return false
+        }
+        let accepted = target.performDragOperation(info)
+        target.concludeDragOperation(info)
+        return accepted
+    }
+
+    @Test("Sidebar note drop targets reject non-note drags such as text or folder reorder drags")
+    func dropTargetsRejectNonNoteDrags() async throws {
+        let container = try NotesStore.makeContainer(inMemory: true)
+        let context = container.mainContext
+        let library = Library(context: context)
+        _ = try library.createFolder(named: "Work")
+        try context.save()
+
+        var selection: NoteScope? = .all
+        let binding = Binding<NoteScope?>(get: { selection }, set: { selection = $0 })
+        let host = NSHostingView(rootView: NavigationSplitView {
+            SidebarView(selection: binding, asksNewFolder: .constant(false))
+        } detail: {
+            EmptyView()
+        }.modelContainer(container))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        host.frame = NSRect(x: 0, y: 0, width: 700, height: 600)
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(700))
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+
+        let sidebar = try #require(allTables(in: host).first)
+        // Row 4 is "Work".
+        let workRowView = try #require(sidebar.rowView(atRow: 4, makeIfNecessary: false))
+        let destination = try #require(draggingDestinationViews(in: workRowView).first)
+        let windowPoint = workRowView.convert(NSPoint(x: workRowView.bounds.midX, y: workRowView.bounds.midY), to: nil)
+
+        for uti in [UTType.utf8PlainText.identifier, "com.apple.SwiftUI.listReorder"] {
+            let pasteboard = NSPasteboard.withUniqueName()
+            defer { pasteboard.releaseGlobally() }
+            let item = NSPasteboardItem()
+            item.setData(Data("not-a-note".utf8), forType: NSPasteboard.PasteboardType(uti))
+            pasteboard.writeObjects([item])
+            let info = NoteDragInfo(pasteboard: pasteboard, location: windowPoint, window: window)
+            #expect(destination.draggingEntered(info).isEmpty, "Unexpectedly accepted \(uti)")
+        }
+    }
+
+    @Test("Every drop-capable sidebar row fills its full row height without vertical dead zones")
+    func dropTargetsFillFullSidebarRowHeight() async throws {
+        let container = try NotesStore.makeContainer(inMemory: true)
+        let context = container.mainContext
+        let library = Library(context: context)
+        let parent = try library.createFolder(named: "Coding")
+        _ = try library.createFolder(named: "Leetcode tips", in: parent)
+        _ = try library.createFolder(named: "Remarks")
+        let unfiledNote = library.createNote(body: "Tagged note")
+        try library.addTag(named: "Swift", to: unfiledNote)
+        let trashedNote = library.createNote(body: "Old note")
+        library.trash(trashedNote)
+        try context.save()
+
+        var selection: NoteScope? = .all
+        let binding = Binding<NoteScope?>(get: { selection }, set: { selection = $0 })
+        let host = NSHostingView(rootView: NavigationSplitView {
+            SidebarView(selection: binding, asksNewFolder: .constant(false), initiallyExpandedFolders: [parent.id])
+        } detail: {
+            EmptyView()
+        }.modelContainer(container))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        host.frame = NSRect(x: 0, y: 0, width: 700, height: 600)
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(700))
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+
+        let sidebar = try #require(allTables(in: host).first)
+
+        // Rows: 0 header, 1 All Notes, 2 Unfiled, 3 Folders header, 4 Coding, 5 Leetcode tips, 6 Remarks,
+        // 7 Tags header, 8 Swift, 9 header, 10 Recently Deleted.
+        #expect(sidebar.numberOfRows == 11)
+        let allNotesHeight = sidebar.rect(ofRow: 1).height
+
+        let expectedTargets: [(row: Int, name: String)] = [
+            (2, "Unfiled"),
+            (4, "Coding"),
+            (5, "Leetcode tips"),
+            (6, "Remarks"),
+            (8, "Swift"),
+            (10, "Recently Deleted")
+        ]
+        for (row, name) in expectedTargets {
+            let rowRect = sidebar.rect(ofRow: row)
+            let rowView = try #require(sidebar.rowView(atRow: row, makeIfNecessary: false))
+            let destinations = draggingDestinationViews(in: rowView)
+            let destRect = try #require(
+                destinations.first.map { $0.convert($0.bounds, to: rowView) },
+                "Missing drop destination for \(name)"
+            )
+
+            #expect(
+                abs(rowRect.height - allNotesHeight) <= 1.0,
+                "\(name) row height \(rowRect.height) drifted from All Notes \(allNotesHeight)"
+            )
+            #expect(
+                abs(destRect.height - rowRect.height) <= 1.0 && destRect.minY <= 0.5,
+                "\(name) drop destination \(destRect) leaves vertical dead zones inside \(rowRect.height)pt row"
+            )
+        }
+    }
+
+    @Test("Dropping a note near the top or bottom edge of any sidebar row files it to that target")
+    func droppingNearRowEdgesFilesNoteToTargetedRow() async throws {
+        let container = try NotesStore.makeContainer(inMemory: true)
+        let context = container.mainContext
+        let library = Library(context: context)
+        let coding = try library.createFolder(named: "Coding")
+        let leetcode = try library.createFolder(named: "Leetcode tips", in: coding)
+        let remarks = try library.createFolder(named: "Remarks")
+        let taggedAnchor = library.createNote(body: "Tagged anchor")
+        try library.addTag(named: "Swift", to: taggedAnchor)
+        let note = library.createNote(body: "# Moving Note\nBody", in: remarks)
+        try context.save()
+
+        var selection: NoteScope? = .all
+        let binding = Binding<NoteScope?>(get: { selection }, set: { selection = $0 })
+        let host = NSHostingView(rootView: NavigationSplitView {
+            SidebarView(selection: binding, asksNewFolder: .constant(false), initiallyExpandedFolders: [coding.id])
+        } detail: {
+            EmptyView()
+        }.modelContainer(container))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        host.frame = NSRect(x: 0, y: 0, width: 700, height: 600)
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(700))
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+
+        let sidebar = try #require(allTables(in: host).first)
+        #expect(sidebar.numberOfRows == 11)
+
+        // Drop near the top edge (y = 2) of the parent folder row (4: "Coding").
+        let codingRowView = try #require(sidebar.rowView(atRow: 4, makeIfNecessary: false))
+        #expect(try performDrop(of: note.id, on: codingRowView, atLocalY: 2, in: window))
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(note.folder?.id == coding.id)
+
+        // Drop near the bottom edge (height - 2) of the nested child folder row (5: "Leetcode tips").
+        let leetcodeRowView = try #require(sidebar.rowView(atRow: 5, makeIfNecessary: false))
+        #expect(try performDrop(of: note.id, on: leetcodeRowView, atLocalY: leetcodeRowView.bounds.height - 2, in: window))
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(note.folder?.id == leetcode.id)
+
+        // Drop near the top edge of "Unfiled" (row 2).
+        let unfiledRowView = try #require(sidebar.rowView(atRow: 2, makeIfNecessary: false))
+        #expect(try performDrop(of: note.id, on: unfiledRowView, atLocalY: 2, in: window))
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(note.folder == nil)
+
+        // Drop near the bottom edge of "Swift" tag row (row 8).
+        let tagRowView = try #require(sidebar.rowView(atRow: 8, makeIfNecessary: false))
+        #expect(try performDrop(of: note.id, on: tagRowView, atLocalY: tagRowView.bounds.height - 2, in: window))
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(note.tags?.contains(where: { $0.name == "Swift" }) == true)
+
+        // Drop near the top edge of "Recently Deleted" (row 10).
+        let trashRowView = try #require(sidebar.rowView(atRow: 10, makeIfNecessary: false))
+        #expect(try performDrop(of: note.id, on: trashRowView, atLocalY: 2, in: window))
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(note.deletedAt != nil)
+    }
+
+    @Test("Note drag preview renders a compact single-line badge narrower than the sidebar")
+    func noteDragPreviewIsCompactAndNarrow() {
+        let longTitleHost = NSHostingView(rootView: NoteDragPreview(
+            title: "A very long note title that should stay compact inside the sidebar while dragging"
+        ))
+        let longSize = longTitleHost.fittingSize
+        #expect(longSize.width > 40 && longSize.width <= 185, "Preview width \(longSize.width) is too wide for sidebar")
+        #expect(longSize.height > 16 && longSize.height <= 36, "Preview height \(longSize.height) obscures multiple sidebar rows")
+
+        let untitledHost = NSHostingView(rootView: NoteDragPreview(title: ""))
+        let untitledSize = untitledHost.fittingSize
+        #expect(untitledSize.width > 40 && untitledSize.width <= 185)
+        #expect(untitledSize.height > 16 && untitledSize.height <= 36)
     }
 }
 #endif

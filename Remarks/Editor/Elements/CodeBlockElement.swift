@@ -38,8 +38,8 @@ struct CodeBlockElement: MarkdownElement {
                 }
             }
         } else {
-            // Keep the language row compact while respecting code line spacing.
-            style.lineSpacing = EditorTheme.codeLineSpacing
+            // Keep the language row compact while applying the code line height multiplier uniformly to empty and filled lines.
+            style.lineHeightMultiple = EditorTheme.lineHeight
             paragraph.addAttribute(.foregroundColor, value: EditorTheme.codeTextColor, range: full)
             Self.applySyntaxColors(to: paragraph, range: line.range, tokens: services.syntaxTokens(for: block))
         }
@@ -62,6 +62,9 @@ struct CodeBlockElement: MarkdownElement {
             guard overlap.length > 0 else { continue }
             let local = NSRange(location: overlap.location - range.location, length: overlap.length)
             paragraph.addAttribute(.foregroundColor, value: EditorTheme.color(for: token.scope), range: local)
+            if let glow = EditorTheme.glow(for: token.scope) {
+                paragraph.addAttribute(.shadow, value: glow, range: local)
+            }
             if let font = EditorTheme.font(for: token.scope) {
                 paragraph.addAttribute(.font, value: font, range: local)
             }

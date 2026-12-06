@@ -16,6 +16,298 @@ import AppKit
 @Suite(.serialized)
 @MainActor
 struct EditorPresentationTests {
+    @Test("Synthwave keeps a visible code surface in light and dark appearance")
+    func synthwaveUsesDistinctBackground() {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        var settings = original
+        settings.codeThemeID = "synthwave"
+        AppearanceModel.shared.settings = settings
+        for dark in [false, true] {
+            #expect(resolvedRGB(EditorTheme.codeBackground, dark: dark) != resolvedRGB(EditorTheme.editorBackground, dark: dark))
+        }
+    }
+
+    @Test("Synthwave glow never reaches the backing store, so copied text carries no shadow")
+    func synthwaveGlowStaysOutOfTheBackingStore() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        var settings = original
+        settings.codeThemeID = "synthwave"
+        AppearanceModel.shared.settings = settings
+
+        let source = "```swift\nlet name = \"Neon\"\n```\n"
+        let (storage, preview) = fixture(source)
+        defer { withExtendedLifetime((storage, preview)) {} }
+        let text = source as NSString
+        let keyword = text.range(of: "let")
+        let line = text.lineRange(for: keyword)
+
+        // The display paragraph glows (guards against this test passing only because glow stopped working)...
+        let display = try #require(preview.textContentStorage(storage, textParagraphWith: line)?.attributedString)
+        #expect(display.attribute(.shadow, at: keyword.location - line.location, effectiveRange: nil) != nil)
+
+        // ...while the stored text, which copy, drag, and export read from, has no shadow anywhere.
+        let backing = try #require(storage.textStorage)
+        var shadows = 0
+        backing.enumerateAttribute(.shadow, in: NSRange(location: 0, length: backing.length)) { value, _, _ in
+            if value != nil { shadows += 1 }
+        }
+        #expect(shadows == 0)
+        #expect(backing.string == source)
+    }
+
+    @Test("Synthwave glow is drawn around code in both light and dark appearance when TextKit renders the block")
+    func synthwaveGlowIsDrawnInBothAppearances() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        var settings = original
+        settings.codeThemeID = "synthwave"
+        AppearanceModel.shared.settings = settings
+
+        // Blank lines on both sides keep other text out of the keyword's halo.
+        let (storage, preview) = fixture("```swift\n\n\nlet\n\n\n```")
+        defer { withExtendedLifetime((storage, preview)) {} }
+        let manager = try #require(storage.textLayoutManagers.first)
+        manager.ensureLayout(for: storage.documentRange)
+        var fragments: [CodeBlockFragment] = []
+        manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: [.ensuresLayout]) { fragment in
+            if let code = fragment as? CodeBlockFragment { fragments.append(code) }
+            return true
+        }
+        let last = try #require(fragments.last)
+        let keywordFragment = try #require(fragments.first { fragment in
+            fragment.textLineFragments.contains { $0.attributedString.string.hasPrefix("let") }
+        })
+        let width = Int(ceil(try #require(manager.textContainer?.size.width)))
+        let height = Int(ceil(last.layoutFragmentFrame.maxY)) + 16
+        let rows = Int(floor(keywordFragment.layoutFragmentFrame.minY)) - 6 ... Int(ceil(keywordFragment.layoutFragmentFrame.maxY)) + 6
+        // Stay inside the card so its edge against the editor background is not mistaken for a glow.
+        let cardMinX = keywordFragment.layoutFragmentFrame.minX + keywordFragment.cardBounds.minX
+        let cardMaxX = keywordFragment.layoutFragmentFrame.minX + keywordFragment.cardBounds.maxX
+        let columns = Int(ceil(cardMinX)) + 8 ... Int(floor(cardMaxX)) - 8
+
+        for dark in [false, true] {
+            let snapshot = try renderFragments(fragments, width: width, height: height, dark: dark)
+            let card = resolvedRGB(EditorTheme.codeBackground, dark: dark)
+            let halo = haloPixelCount(in: snapshot, rows: rows, columns: columns, background: card)
+            #expect(halo > 0, "Code should glow in both appearances, dark=\(dark)")
+        }
+    }
+
+    /// Pixels at least 3 px from any strong text pixel that still differ from the background: a blurred shadow, not antialiasing.
+    private func haloPixelCount(in snapshot: BitmapSnapshot, rows: ClosedRange<Int>, columns: ClosedRange<Int>,
+                                background: (UInt8, UInt8, UInt8)) -> Int {
+        func difference(_ pixel: (UInt8, UInt8, UInt8)) -> Int {
+            max(abs(Int(pixel.0) - Int(background.0)), max(abs(Int(pixel.1) - Int(background.1)), abs(Int(pixel.2) - Int(background.2))))
+        }
+        let ys = max(rows.lowerBound, 0) ... min(rows.upperBound, snapshot.height - 1)
+        let xs = max(columns.lowerBound, 0) ... min(columns.upperBound, snapshot.width - 1)
+        var ink: [(Int, Int)] = []
+        for y in ys {
+            for x in xs where difference(snapshot.pixel(x: x, y: y)) > 40 { ink.append((x, y)) }
+        }
+        guard !ink.isEmpty else { return 0 }
+        var count = 0
+        for y in ys {
+            for x in xs where difference(snapshot.pixel(x: x, y: y)) > 4 {
+                let farFromInk = !ink.contains { abs($0.0 - x) < 3 && abs($0.1 - y) < 3 }
+                if farFromInk { count += 1 }
+            }
+        }
+        return count
+    }
+
+    @Test("Synthwave shares one glow shadow per scope, so coloring a large code block stays fast")
+    func synthwaveGlowShadowsAreSharedAndFast() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        var settings = original
+        settings.codeThemeID = "synthwave"
+        AppearanceModel.shared.settings = settings
+
+        // One instance per scope lets the attributed string merge neighboring runs instead of comparing thousands of objects.
+        let keyword = try #require(EditorTheme.glow(for: .keyword))
+        #expect(keyword === EditorTheme.glow(for: .keyword))
+
+        // Measured before the fix: 3,200 tokens took about 3 s with a shadow per token, and 3 ms with a shared one.
+        let line = "let value = compute(name: \"Neon\", count: 42) // note\n"
+        let source = String(repeating: line, count: 400)
+        let tokens = try #require(SyntaxGrammars.engine(forLanguage: "swift")).tokens(in: source)
+        let paragraph = NSMutableAttributedString(string: source)
+        let elapsed = ContinuousClock().measure {
+            CodeBlockElement.applySyntaxColors(to: paragraph, range: NSRange(location: 0, length: paragraph.length), tokens: tokens)
+        }
+        #expect(elapsed < .milliseconds(500), "Coloring \(tokens.count) tokens took \(elapsed)")
+    }
+
+    @Test("A bullet mark is drawn as • in the display paragraph while the stored text stays as typed", arguments: ["-", "*", "+"])
+    func bulletMarksAreDrawnAsBullets(marker: String) throws {
+        let source = "\(marker) item"
+        let (storage, preview) = fixture(source)
+        defer { withExtendedLifetime((storage, preview)) {} }
+        let line = NSRange(location: 0, length: (source as NSString).length)
+        let display = try #require(preview.textContentStorage(storage, textParagraphWith: line)?.attributedString)
+        #expect(display.string == "\u{2022} item")
+        // Same length, so every selection and edit offset still lines up with the stored Markdown.
+        #expect(display.length == line.length)
+        let color = try #require(display.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? EditorColor)
+        for dark in [false, true] {
+            #expect(resolvedRGB(color, dark: dark) == resolvedRGB(EditorTheme.listMarkerColor, dark: dark))
+        }
+        #expect(storage.textStorage?.string == source)
+    }
+
+    @Test("A nested bullet keeps its indentation, and a wrapped line continues under the text after the drawn bullet")
+    func nestedBulletKeepsIndentAndHangingIndentFollowsTheDrawnBullet() throws {
+        let source = "  - item"
+        let (storage, preview) = fixture(source)
+        defer { withExtendedLifetime((storage, preview)) {} }
+        let line = NSRange(location: 0, length: (source as NSString).length)
+        let display = try #require(preview.textContentStorage(storage, textParagraphWith: line)?.attributedString)
+        #expect(display.string == "  \u{2022} item")
+        let style = try #require(display.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        let prefix = display.attributedSubstring(from: NSRange(location: 0, length: 4))
+        #expect(abs((style.headIndent - style.firstLineHeadIndent) - prefix.size().width) < 0.5)
+    }
+
+    @Test("The drawn bullet has at least 3:1 contrast against the editor background in light and dark appearance, whatever the accent")
+    func drawnBulletHasSufficientContrast() throws {
+        for dark in [false, true] {
+            let background = resolvedRGB(EditorTheme.editorBackground, dark: dark)
+            let bullet = compositedRGB(EditorTheme.listMarkerColor, over: background, dark: dark)
+            let ratio = RGB(red: Double(bullet.0) / 255, green: Double(bullet.1) / 255, blue: Double(bullet.2) / 255)
+                .contrast(with: RGB(red: Double(background.0) / 255, green: Double(background.1) / 255, blue: Double(background.2) / 255))
+            #expect(ratio >= 3, "\(dark ? "Dark" : "Light") appearance: \(ratio)")
+        }
+    }
+
+    /// The color as it appears over an opaque background, because label colors are partly transparent.
+    private func compositedRGB(_ color: EditorColor, over background: (UInt8, UInt8, UInt8), dark: Bool) -> (UInt8, UInt8, UInt8) {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var components: [CGFloat] = [0, 0, 0, 1]
+        #if canImport(UIKit)
+        let cgColor = color.resolvedColor(with: UITraitCollection(userInterfaceStyle: dark ? .dark : .light)).cgColor
+        if let converted = cgColor.converted(to: colorSpace, intent: .defaultIntent, options: nil), let values = converted.components, values.count >= 4 {
+            components = values
+        }
+        #else
+        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            if let converted = color.cgColor.converted(to: colorSpace, intent: .defaultIntent, options: nil),
+               let values = converted.components, values.count >= 4 {
+                components = values
+            }
+        }
+        #endif
+        let alpha = components[3]
+        func mix(_ foreground: CGFloat, _ behind: UInt8) -> UInt8 {
+            UInt8(max(0, min(255, (foreground * alpha + CGFloat(behind) / 255 * (1 - alpha)) * 255)).rounded())
+        }
+        return (mix(components[0], background.0), mix(components[1], background.1), mix(components[2], background.2))
+    }
+
+    @Test("The bullet color is the accent color when the shared rule picks it, and otherwise the dim color")
+    func bulletColorFollowsTheSharedRule() throws {
+        for dark in [false, true] {
+            let background = resolvedRGB(EditorTheme.editorBackground, dark: dark)
+            let accent = resolvedRGB(EditorTheme.accentColor, dark: dark)
+            let tint = ListMarkerTint.bullet(
+                accent: RGB(red: Double(accent.0) / 255, green: Double(accent.1) / 255, blue: Double(accent.2) / 255),
+                background: RGB(red: Double(background.0) / 255, green: Double(background.1) / 255, blue: Double(background.2) / 255),
+                increaseContrast: EditorTheme.increaseContrast
+            )
+            let expected: EditorColor
+            switch tint {
+            case .accent: expected = EditorTheme.accentColor
+            case .secondary: expected = EditorTheme.dimColor
+            case .primary: expected = EditorTheme.baseColor
+            }
+            #expect(resolvedRGB(EditorTheme.listMarkerColor, dark: dark) == resolvedRGB(expected, dark: dark), "\(dark ? "Dark" : "Light") appearance, \(tint)")
+        }
+    }
+
+    @Test("A numbered list mark keeps the dim color: it is text, which needs more contrast than the accent gives on white")
+    func numberedMarkKeepsTheDimColor() throws {
+        let source = "1. item"
+        let (storage, preview) = fixture(source)
+        defer { withExtendedLifetime((storage, preview)) {} }
+        let line = NSRange(location: 0, length: (source as NSString).length)
+        let display = try #require(preview.textContentStorage(storage, textParagraphWith: line)?.attributedString)
+        let color = try #require(display.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? EditorColor)
+        #expect(components(color) == components(EditorTheme.dimColor))
+    }
+
+    @Test("Numbered lists, checklists, and quotes keep drawing as they did", arguments: ["1. item", "> quote", "- [ ] task"])
+    func otherBlocksAreNotDrawnAsBullets(source: String) throws {
+        let (storage, preview) = fixture(source)
+        defer { withExtendedLifetime((storage, preview)) {} }
+        let line = NSRange(location: 0, length: (source as NSString).length)
+        let display = try #require(preview.textContentStorage(storage, textParagraphWith: line)?.attributedString)
+        #expect(!display.string.contains("\u{2022}"))
+    }
+
+    @Test("Glow is visible in both appearances and never with Increase Contrast, for the editor and the settings preview alike")
+    func glowVisibilityRule() {
+        #expect(EditorTheme.glowVisible(isDark: true, increaseContrast: false))
+        #expect(EditorTheme.glowVisible(isDark: false, increaseContrast: false))
+        #expect(!EditorTheme.glowVisible(isDark: true, increaseContrast: true))
+        #expect(!EditorTheme.glowVisible(isDark: false, increaseContrast: true))
+    }
+
+    @Test("Synthwave glows every highlighted token except comments without changing source text")
+    func synthwaveGlowIsDisplayOnly() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        for themeID in ["synthwave", "standard"] {
+            var settings = original
+            settings.codeThemeID = themeID
+            AppearanceModel.shared.settings = settings
+            #expect(EditorTheme.glow(for: .keyword, increaseContrast: true) == nil)
+            #expect(EditorTheme.glow(for: .string, increaseContrast: true) == nil)
+            let paragraph = NSMutableAttributedString(string: "let name = \"Neon\" // Comment\nrender(Color, 42)")
+            let originalText = paragraph.string
+            let source = originalText as NSString
+            let tokens = [
+                SyntaxToken(scope: .keyword, range: source.range(of: "let")),
+                SyntaxToken(scope: .string, range: source.range(of: "\"Neon\"")),
+                SyntaxToken(scope: .comment, range: source.range(of: "// Comment")),
+                SyntaxToken(scope: .function, range: source.range(of: "render")),
+                SyntaxToken(scope: .type, range: source.range(of: "Color")),
+                SyntaxToken(scope: .number, range: source.range(of: "42")),
+            ]
+            CodeBlockElement.applySyntaxColors(to: paragraph,
+                                              range: NSRange(location: 0, length: paragraph.length),
+                                              tokens: tokens)
+            #expect(paragraph.string == originalText)
+            for token in tokens {
+                let shadow = paragraph.attribute(.shadow, at: token.range.location, effectiveRange: nil) as? NSShadow
+                if themeID == "synthwave" && token.scope != .comment {
+                    let glow = try #require(shadow)
+                    #expect(glow.shadowOffset == .zero)
+                    #expect(glow.shadowBlurRadius > 0 && glow.shadowBlurRadius <= 4)
+                    #if canImport(UIKit)
+                    let color = try #require(glow.shadowColor as? EditorColor)
+                    #expect(color.resolvedColor(with: UITraitCollection(userInterfaceStyle: .light)).cgColor.alpha == 0.25)
+                    #expect(color.resolvedColor(with: UITraitCollection { traits in
+                        traits.userInterfaceStyle = .dark
+                        traits.accessibilityContrast = .high
+                    }).cgColor.alpha == 0)
+                    #else
+                    let color = try #require(glow.shadowColor)
+                    NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+                        #expect(color.alphaComponent == 0.25)
+                    }
+                    NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance {
+                        #expect(color.alphaComponent > 0)
+                    }
+                    #endif
+                } else {
+                    #expect(shadow == nil)
+                }
+            }
+        }
+    }
+
     @Test(arguments: ["# Heading", "> quote", "**bold** and `code`", "[link](https://example.com)", "- item", "---", "Title\n=====", "```python\nprint(1)\n```", "~~~swift\nlet x = 1\n~~~", "```\n", "> first\n> "])
     func visibleSyntaxUsesNativeEditing(source: String) throws {
         let (content, preview) = fixture(source)
@@ -25,7 +317,9 @@ struct EditorPresentationTests {
         while location < text.length {
             let range = text.lineRange(for: NSRange(location: location, length: 0))
             let styled = preview.textContentStorage(content, textParagraphWith: range)?.attributedString
-            #expect(styled?.string ?? text.substring(with: range) == text.substring(with: range))
+            // The display paragraph matches the source except that a bullet mark is drawn as a bullet (same length).
+            let shown = (styled?.string ?? text.substring(with: range)).replacingOccurrences(of: "\u{2022}", with: "-")
+            #expect(shown == text.substring(with: range))
             location = NSMaxRange(range)
         }
         for offset in 0...text.length {
@@ -216,9 +510,22 @@ struct EditorPresentationTests {
     }
 
     @Test func everyFormattingCommandIsDiscoverable() {
-        let commands = EditorCommandCatalog.keyboardBar
+        let commands = EditorCommandCatalog.all.compactMap { item -> MarkdownCommand? in
+            if case .command(let command) = item { command } else { nil }
+        }
         #expect(Set(commands) == Set(MarkdownCommand.allCases))
-        #expect(commands.count == Set(commands).count)
+        #expect(commands.count == Set(commands).count, "A command is offered once, not twice")
+    }
+
+    @Test("The toolbar and the keyboard bar offer the same controls in the same order: the catalog's, with the rest behind More")
+    func formattingSurfacesShareOneList() {
+        #expect(EditorCommandCatalog.all == EditorCommandCatalog.primary + EditorCommandCatalog.more.map(EditorCommandCatalog.Item.command))
+        #expect(EditorCommandCatalog.all.filter { $0 == .attach }.count == 1, "Attach is one control, in the first group")
+        #expect(EditorCommandCatalog.primary.contains(.attach))
+        #expect(EditorCommandCatalog.primary.prefix(3) == [.command(.heading), .command(.bold), .command(.italic)],
+                "The most used come first, because the last are folded away or scrolled out of sight")
+        let primaryCommands = Set(EditorCommandCatalog.primary)
+        #expect(EditorCommandCatalog.more.allSatisfy { !primaryCommands.contains(.command($0)) }, "More holds only what the first group does not")
     }
 
     @Test func tableFocusCannotEditAnOldDocumentSelection() {
@@ -986,6 +1293,527 @@ struct EditorPresentationTests {
         }
     }
 
+    @Test("Resizing a note with a code block updates card width in place without tearing down fragments")
+    func codeBlockResizesWithoutFragmentInvalidationOrFlicker() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let note = Library(context: store.mainContext).createNote(body: """
+        Intro paragraph.
+
+        ```swift
+        let shortLine = 1
+        let longerLineThatWrapsWhenWindowShrinks = "hello world from remarks editor resizing check"
+        ```
+
+        Trailing paragraph.
+        """)
+        try store.mainContext.save()
+
+        #if canImport(UIKit)
+        let host = UIHostingController(
+            rootView: NoteEditor(note: note)
+                .modelContainer(store)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 420, height: 640)
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        func findTextView(in view: UIView) -> UITextView? {
+            if let textView = view as? UITextView { return textView }
+            for subview in view.subviews {
+                if let found = findTextView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        func resizeWindow(toWidth width: CGFloat) {
+            window.frame = CGRect(x: 0, y: 0, width: width, height: 640)
+            host.view.setNeedsLayout()
+            window.layoutIfNeeded()
+        }
+
+        for _ in 0..<8 {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let textView = try #require(findTextView(in: host.view))
+        #else
+        let host = NSHostingView(
+            rootView: NoteEditor(note: note)
+                .modelContainer(store)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 420),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func findTextView(in view: NSView) -> NSTextView? {
+            if let textView = view as? NSTextView { return textView }
+            for subview in view.subviews {
+                if let found = findTextView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        func resizeWindow(toWidth width: CGFloat) {
+            window.setContentSize(NSSize(width: width, height: 420))
+            window.layoutIfNeeded()
+        }
+
+        for _ in 0..<8 {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let textView = try #require(findTextView(in: host))
+        #endif
+
+        let manager = try #require(textView.textLayoutManager)
+        let storage = try #require(manager.textContentManager as? NSTextContentStorage)
+        manager.ensureLayout(for: storage.documentRange)
+
+        func snapshotCodeFragments() -> [(id: ObjectIdentifier, state: NSTextLayoutFragment.State, cardWidth: CGFloat)] {
+            var result: [(ObjectIdentifier, NSTextLayoutFragment.State, CGFloat)] = []
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: []) { fragment in
+                if let code = fragment as? CodeBlockFragment {
+                    result.append((ObjectIdentifier(code), code.state, code.cardBounds.width))
+                }
+                return true
+            }
+            return result
+        }
+
+        let initial = snapshotCodeFragments()
+        #expect(initial.count == 4)
+        #expect(initial.allSatisfy { $0.state == .layoutAvailable })
+        let initialIDs = initial.map(\.id)
+
+        let narrowWidth: CGFloat = {
+            #if canImport(UIKit)
+            return 300
+            #else
+            return 420
+            #endif
+        }()
+        resizeWindow(toWidth: narrowWidth)
+
+        let narrowContainerWidth = try #require(manager.textContainer?.size.width)
+        let padding = try #require(manager.textContainer?.lineFragmentPadding)
+        let narrowSync = snapshotCodeFragments()
+        #expect(narrowSync.map(\.id) == initialIDs)
+        #expect(narrowSync.allSatisfy { $0.state == .layoutAvailable })
+        for item in narrowSync {
+            #expect(abs(item.cardWidth - (narrowContainerWidth - 2 * padding)) < 0.5)
+        }
+
+        await Task.yield()
+        let narrowAfterYield = snapshotCodeFragments()
+        #expect(narrowAfterYield.map(\.id) == initialIDs)
+        #expect(narrowAfterYield.allSatisfy { $0.state == .layoutAvailable })
+
+        try await Task.sleep(for: .milliseconds(80))
+        let narrowSettled = snapshotCodeFragments()
+        #expect(narrowSettled.map(\.id) == initialIDs)
+        #expect(narrowSettled.allSatisfy { $0.state == .layoutAvailable })
+
+        let wideWidth: CGFloat = {
+            #if canImport(UIKit)
+            return 440
+            #else
+            return 640
+            #endif
+        }()
+        resizeWindow(toWidth: wideWidth)
+        try await Task.sleep(for: .milliseconds(80))
+
+        let wideContainerWidth = try #require(manager.textContainer?.size.width)
+        let wideSettled = snapshotCodeFragments()
+        #expect(wideSettled.map(\.id) == initialIDs)
+        #expect(wideSettled.allSatisfy { $0.state == .layoutAvailable })
+        for item in wideSettled {
+            #expect(abs(item.cardWidth - (wideContainerWidth - 2 * padding)) < 0.5)
+        }
+    }
+
+    @Test("Resizing an editor with attachments, table grids, and code blocks updates layout and overlays synchronously without rebuilding fragments")
+    func attachmentTableAndCodeResizeSynchronouslyWithoutFragmentInvalidation() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let context = store.mainContext
+        let note = Library(context: context).createNote(body: "")
+
+        let cgContext = try #require(CGContext(
+            data: nil, width: 1200, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cgImage = try #require(cgContext.makeImage())
+        let pngData = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(pngData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        #expect(CGImageDestinationFinalize(dest))
+
+        let photo = try AttachmentStore(context: context).add(
+            data: pngData as Data,
+            fileName: "WideSample.png",
+            typeIdentifier: UTType.png.identifier,
+            to: note
+        )
+        note.setBody("""
+        Intro paragraph.
+
+        \(AttachmentStore.markdown(for: photo))
+
+        | Feature | State |
+        | --- | --- |
+        | Layout | Stable |
+        | Overlays | Synced |
+
+        ```swift
+        let value = 42
+        ```
+
+        Trailing paragraph.
+        """)
+        try context.save()
+
+        #if canImport(UIKit)
+        let host = UIHostingController(
+            rootView: NoteEditor(note: note)
+                .modelContainer(store)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 420, height: 860)
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        func findTextView(in view: UIView) -> UITextView? {
+            if let textView = view as? UITextView { return textView }
+            for subview in view.subviews {
+                if let found = findTextView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        func hostingControllers(in controller: UIViewController) -> [UIViewController] {
+            [controller] + controller.children.flatMap(hostingControllers(in:))
+        }
+
+        func tableHostFrame(in textView: UITextView) -> CGRect? {
+            hostingControllers(in: host)
+                .compactMap { $0 as? UIHostingController<TableGridView> }
+                .first { $0.view.isDescendant(of: textView) && !$0.view.isHidden }?
+                .view.frame
+        }
+
+        func copyButtonHostFrame(in textView: UITextView) -> CGRect? {
+            hostingControllers(in: host)
+                .compactMap { $0 as? UIHostingController<CodeCopyButton> }
+                .first { $0.view.isDescendant(of: textView) && !$0.view.isHidden }?
+                .view.frame
+        }
+
+        func resizeWindow(toWidth width: CGFloat) {
+            window.frame = CGRect(x: 0, y: 0, width: width, height: 860)
+            host.view.setNeedsLayout()
+            window.layoutIfNeeded()
+        }
+
+        for _ in 0..<12 {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let textView = try #require(findTextView(in: host.view))
+        let resizeWidths: [CGFloat] = [340, 280, 380, 440]
+        #else
+        let host = NSHostingView(
+            rootView: NoteEditor(note: note)
+                .modelContainer(store)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 820),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func findTextView(in view: NSView) -> NSTextView? {
+            if let textView = view as? NSTextView { return textView }
+            for subview in view.subviews {
+                if let found = findTextView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        func findViews<T: NSView>(_ type: T.Type, in view: NSView) -> [T] {
+            ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { findViews(type, in: $0) }
+        }
+
+        func tableHostFrame(in textView: NSTextView) -> CGRect? {
+            findViews(NSHostingView<TableGridView>.self, in: textView)
+                .first { !$0.isHidden }?.frame
+        }
+
+        func copyButtonHostFrame(in textView: NSTextView) -> CGRect? {
+            findViews(NSHostingView<CodeCopyButton>.self, in: textView)
+                .first { !$0.isHidden }?.frame
+        }
+
+        func resizeWindow(toWidth width: CGFloat) {
+            window.setContentSize(NSSize(width: width, height: 820))
+            window.layoutIfNeeded()
+        }
+
+        for _ in 0..<12 {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let textView = try #require(findTextView(in: host))
+        let resizeWidths: [CGFloat] = [520, 400, 500, 680]
+        #endif
+
+        let manager = try #require(textView.textLayoutManager)
+        let storage = try #require(manager.textContentManager as? NSTextContentStorage)
+
+        func snapshotFragments() -> [(id: ObjectIdentifier, state: NSTextLayoutFragment.State, frame: CGRect, attachmentBounds: CGRect?, cardWidth: CGFloat?)] {
+            var items: [(ObjectIdentifier, NSTextLayoutFragment.State, CGRect, CGRect?, CGFloat?)] = []
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: []) { fragment in
+                let attachmentBounds = (fragment as? AttachmentFragment)?.attachmentBounds
+                let cardWidth = (fragment as? CodeBlockFragment)?.cardBounds.width
+                items.append((ObjectIdentifier(fragment), fragment.state, fragment.layoutFragmentFrame, attachmentBounds, cardWidth))
+                return true
+            }
+            return items
+        }
+
+        // Wait for photo decode + initial overlays to settle.
+        for _ in 0..<40 {
+            manager.ensureLayout(for: storage.documentRange)
+            let frags = snapshotFragments()
+            let photoReady = frags.contains { ($0.attachmentBounds?.height ?? 0) > AttachmentFragment.chipHeight + 10 }
+            if photoReady, tableHostFrame(in: textView) != nil, copyButtonHostFrame(in: textView) != nil {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        manager.ensureLayout(for: storage.documentRange)
+        let initial = snapshotFragments()
+        #expect(initial.allSatisfy { $0.state == .layoutAvailable })
+        let initialIDs = initial.map(\.id)
+        #expect(try #require(tableHostFrame(in: textView)) != .zero)
+        #expect(try #require(copyButtonHostFrame(in: textView)) != .zero)
+
+        for targetWidth in resizeWidths {
+            resizeWindow(toWidth: targetWidth)
+
+            let containerWidth = try #require(manager.textContainer?.size.width)
+            let padding = try #require(manager.textContainer?.lineFragmentPadding)
+            let syncFrags = snapshotFragments()
+            #expect(syncFrags.map(\.id) == initialIDs)
+            #expect(syncFrags.allSatisfy { $0.state == .layoutAvailable })
+
+            let syncAttachmentBounds = syncFrags.compactMap(\.attachmentBounds)
+            try #require(syncAttachmentBounds.count == 1)
+            #expect(syncAttachmentBounds[0].width <= containerWidth - 2 * padding + 0.5)
+            #expect(syncAttachmentBounds[0].height > AttachmentFragment.chipHeight)
+
+            let tableBody = try #require(MarkdownTable(parsing: """
+            | Feature | State |
+            | --- | --- |
+            | Layout | Stable |
+            | Overlays | Synced |
+            """))
+            let expectedTableWidth = TableGridView.width(for: tableBody, in: containerWidth, padding: padding, gutter: LivePreviewController.tableGutter)
+            let syncTableFrame = try #require(tableHostFrame(in: textView))
+            let syncCopyFrame = try #require(copyButtonHostFrame(in: textView))
+            let syncTrailingMinY = try #require(syncFrags.last?.frame.minY)
+            // Table overlay width must already track the resized container width synchronously.
+            #expect(abs(syncTableFrame.width - expectedTableWidth) < 1.0)
+
+            await Task.yield()
+            let yieldFrags = snapshotFragments()
+            #expect(yieldFrags.map(\.id) == initialIDs)
+            #expect(yieldFrags.allSatisfy { $0.state == .layoutAvailable })
+
+            try await Task.sleep(for: .milliseconds(80))
+            let settledFrags = snapshotFragments()
+            #expect(settledFrags.map(\.id) == initialIDs)
+            #expect(settledFrags.allSatisfy { $0.state == .layoutAvailable })
+
+            let settledTableFrame = try #require(tableHostFrame(in: textView))
+            let settledCopyFrame = try #require(copyButtonHostFrame(in: textView))
+            let settledTrailingMinY = try #require(settledFrags.last?.frame.minY)
+            #expect(abs(settledTrailingMinY - syncTrailingMinY) < 0.5)
+            #expect(abs(settledTableFrame.minX - syncTableFrame.minX) < 0.5)
+            #expect(abs(settledTableFrame.minY - syncTableFrame.minY) < 0.5)
+            #expect(abs(settledTableFrame.width - syncTableFrame.width) < 0.5)
+            #expect(abs(settledCopyFrame.minX - syncCopyFrame.minX) < 0.5)
+            #expect(abs(settledCopyFrame.minY - syncCopyFrame.minY) < 0.5)
+        }
+    }
+
+    @Test("Shrinking a note with inline math, display math, and Mermaid diagrams reuses cached renders without fragment rebuilds")
+    func richPreviewShrinkReusesCachedSnapshotWithoutRebuild() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let note = Library(context: store.mainContext).createNote(body: """
+        Inline $x^2 + y^2 = z^2$ check.
+
+        $$
+        \\sum_{i=1}^{24} a_i x^i + \\int_0^1 f(t)\\,dt = \\frac{n(n+1)}{2}
+        $$
+
+        ```mermaid
+        flowchart LR
+          A[Write Draft] --> B[Review Changes] --> C[Run Tests] --> D[Ship Release]
+        ```
+
+        Trailing paragraph.
+        """)
+        try store.mainContext.save()
+
+        #if canImport(UIKit)
+        let host = UIHostingController(
+            rootView: NoteEditor(note: note)
+                .modelContainer(store)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 420, height: 860)
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        func findTextView(in view: UIView) -> UITextView? {
+            if let textView = view as? UITextView { return textView }
+            for subview in view.subviews {
+                if let found = findTextView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        func resizeWindow(toWidth width: CGFloat) {
+            window.frame = CGRect(x: 0, y: 0, width: width, height: 860)
+            host.view.setNeedsLayout()
+            window.layoutIfNeeded()
+        }
+
+        for _ in 0..<10 {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let textView = try #require(findTextView(in: host.view))
+        let shrinkWidths: [CGFloat] = [360, 310, 260]
+        #else
+        let host = NSHostingView(
+            rootView: NoteEditor(note: note)
+                .modelContainer(store)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 820),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func findTextView(in view: NSView) -> NSTextView? {
+            if let textView = view as? NSTextView { return textView }
+            for subview in view.subviews {
+                if let found = findTextView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        func resizeWindow(toWidth width: CGFloat) {
+            window.setContentSize(NSSize(width: width, height: 820))
+            window.layoutIfNeeded()
+        }
+
+        for _ in 0..<10 {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let textView = try #require(findTextView(in: host))
+        let shrinkWidths: [CGFloat] = [520, 420, 340]
+        #endif
+
+        let manager = try #require(textView.textLayoutManager)
+        let storage = try #require(manager.textContentManager as? NSTextContentStorage)
+
+        func snapshotRichState() -> (ids: [ObjectIdentifier], trailingMinY: CGFloat?, attachmentWidths: [CGFloat]) {
+            var ids: [ObjectIdentifier] = []
+            var trailingMinY: CGFloat?
+            var attachmentWidths: [CGFloat] = []
+            manager.enumerateTextLayoutFragments(from: storage.documentRange.location, options: []) { fragment in
+                ids.append(ObjectIdentifier(fragment))
+                trailingMinY = fragment.layoutFragmentFrame.minY
+                if let paragraph = (fragment.textElement as? NSTextParagraph)?.attributedString {
+                    paragraph.enumerateAttribute(.attachment, in: NSRange(location: 0, length: paragraph.length)) { value, _, _ in
+                        if value is DynamicBoundsAttachment, let lineBounds = fragment.textLineFragments.first?.typographicBounds {
+                            attachmentWidths.append(lineBounds.width)
+                        }
+                    }
+                }
+                return true
+            }
+            return (ids, trailingMinY, attachmentWidths)
+        }
+
+        for _ in 0..<120 {
+            manager.ensureLayout(for: storage.documentRange)
+            if snapshotRichState().attachmentWidths.count >= 3 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        window.layoutIfNeeded()
+        manager.ensureLayout(for: storage.documentRange)
+        let initial = snapshotRichState()
+        #expect(initial.attachmentWidths.count >= 3)
+
+        for width in shrinkWidths {
+            resizeWindow(toWidth: width)
+            let containerWidth = try #require(manager.textContainer?.size.width)
+            let padding = try #require(manager.textContainer?.lineFragmentPadding)
+            let sync = snapshotRichState()
+            #expect(sync.ids == initial.ids)
+            for attachmentWidth in sync.attachmentWidths {
+                #expect(attachmentWidth <= containerWidth - 2 * padding + 0.5)
+            }
+
+            // Wait past the 150ms rich-width debounce to verify no async re-render invalidation or shift occurs.
+            try await Task.sleep(for: .milliseconds(220))
+            let settled = snapshotRichState()
+            #expect(settled.ids == initial.ids)
+            #expect(abs((settled.trailingMinY ?? 0) - (sync.trailingMinY ?? 0)) < 0.5)
+        }
+    }
+
     @Test("Appearance settings preview draws the active code theme card behind its code block")
     func appearancePreviewDrawsCodeThemeCardBackground() throws {
         let original = AppearanceModel.shared.settings
@@ -1026,8 +1854,42 @@ struct EditorPresentationTests {
         }
     }
 
-    private func renderAppearancePreview(revision: Int, width: CGFloat, dark: Bool) throws -> BitmapSnapshot {
-        let view = AppearancePreview(revision: revision)
+    @Test("Selecting a code theme keeps the theme row dimensions unchanged")
+    func themeSelectionKeepsRowDimensions() throws {
+        for width: CGFloat? in [nil, 280, 340, 400, 600] {
+            var baseline: CGSize?
+            for theme in CodeTheme.builtIn {
+                let renderer = ImageRenderer(content: ThemeSwatches(selection: .constant(theme.id)))
+                renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+                let image = try #require(renderer.cgImage)
+                let size = CGSize(width: image.width, height: image.height)
+                if let baseline {
+                    #expect(size == baseline, "Selecting \(theme.id) changes the row size at width \(String(describing: width))")
+                } else {
+                    baseline = size
+                }
+            }
+        }
+    }
+
+    @Test("The Synthwave settings preview renders visible glow in both appearances")
+    func synthwavePreviewShowsGlow() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        var settings = original
+        settings.codeThemeID = "synthwave"
+        AppearanceModel.shared.settings = settings
+        for dark in [false, true] {
+            let normal = try renderAppearancePreview(revision: AppearanceModel.shared.revision, width: 400, dark: dark)
+            let increased = try renderAppearancePreview(revision: AppearanceModel.shared.revision, width: 400, dark: dark, glowEnabled: false)
+            #expect(normal.width == increased.width && normal.height == increased.height)
+            let changed = zip(normal.pixels, increased.pixels).filter { abs(Int($0) - Int($1)) > 4 }.count
+            #expect(changed > 30)
+        }
+    }
+
+    private func renderAppearancePreview(revision: Int, width: CGFloat, dark: Bool, glowEnabled: Bool = true) throws -> BitmapSnapshot {
+        let view = AppearancePreview(revision: revision, glowEnabled: glowEnabled)
             .frame(width: width)
             .background(Color(EditorTheme.editorBackground))
             .environment(\.colorScheme, dark ? .dark : .light)
@@ -1147,8 +2009,8 @@ struct EditorPresentationTests {
     }
 
     #if canImport(UIKit)
-    @Test("Appearance settings preview sits directly on the grouped Form background without an extra cell box")
-    func appearanceSettingsPreviewRowHasNoCellBoxAndContrastsWithStandardDarkCard() async throws {
+    @Test("Appearance settings preview sits on the editor's background, and the Standard dark code card stands out from it")
+    func appearanceSettingsPreviewSitsOnTheEditorBackgroundAndContrastsWithStandardDarkCard() async throws {
         let original = AppearanceModel.shared.settings
         defer { AppearanceModel.shared.settings = original }
         var next = original
@@ -1199,27 +2061,332 @@ struct EditorPresentationTests {
 
             let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: dark)
             let cardX = snapshot.width - 50
-            // Scan only the Preview section (top half of the sheet) for the Standard code card.
-            let cardRows = (0..<(snapshot.height / 2)).filter { y in
+            // The first unbroken run of card-colored rows is the Standard code card (in Dark Mode the cells of the sections
+            // below have the same color, so only the first run counts; in Light Mode it starts at the top, as the card
+            // matches the Form backdrop there, and still ends where the card ends).
+            let matching = (0..<snapshot.height).filter { y in
                 let p = snapshot.pixel(x: cardX, y: y)
                 return max(abs(Int(p.0) - Int(cardColor.0)),
                            max(abs(Int(p.1) - Int(cardColor.1)),
                                abs(Int(p.2) - Int(cardColor.2)))) <= 4
             }
-            let lastCardRow = try #require(cardRows.last, "dark=\(dark) Preview card row not found")
-            let midRow = try #require(cardRows.dropFirst(cardRows.count / 2).first)
+            var lastCardRow = try #require(matching.first, "dark=\(dark) Preview card row not found")
+            for y in matching.dropFirst() {
+                guard y == lastCardRow + 1 else { break }
+                lastCardRow = y
+            }
 
-            // Directly below the code card (inside AppearancePreview's vertical padding), the row must show the
-            // grouped Form backdrop itself rather than an extra opaque cell background.
-            let formBackdrop = snapshot.pixel(x: 6, y: midRow)
-            let rowBottomPadding = snapshot.pixel(x: snapshot.width / 2, y: lastCardRow + 2)
-            expectPixel(rowBottomPadding, matches: formBackdrop, "dark=\(dark) Preview sits directly on Form backdrop")
+            // Below the code card, inside the row's own padding, the row shows the editor's background as it resolves in
+            // the sheet (white in Light Mode; the sheet's own level in Dark Mode), not the grouped cell color.
+            let editorBackground = host.traitCollection.resolvedRGB(EditorTheme.editorBackground)
+            let rowBottomPadding = snapshot.pixel(x: snapshot.width / 2, y: lastCardRow + 6)
+            expectPixel(rowBottomPadding, matches: editorBackground, "dark=\(dark) Preview row shows the editor background")
 
             if dark {
-                let diff = max(abs(Int(formBackdrop.0) - Int(cardColor.0)),
-                               max(abs(Int(formBackdrop.1) - Int(cardColor.1)),
-                                   abs(Int(formBackdrop.2) - Int(cardColor.2))))
-                #expect(diff >= 12, "Preview backdrop \(formBackdrop) blends with Standard dark code card \(cardColor)")
+                let diff = max(abs(Int(editorBackground.0) - Int(cardColor.0)),
+                               max(abs(Int(editorBackground.1) - Int(cardColor.1)),
+                                   abs(Int(editorBackground.2) - Int(cardColor.2))))
+                #expect(diff >= 12, "Preview background \(editorBackground) blends with Standard dark code card \(cardColor)")
+            }
+        }
+    }
+
+    @Test("Keyboard formatting bar active button keeps tint fill and contrasting symbol across light, dark, increase contrast, and custom tints")
+    func keyboardFormattingBarActiveButtonContrastsAcrossAppearances() async throws {
+        let commands = EditorCommands()
+        commands.activeCommands = [.bold]
+
+        struct Variant {
+            let name: String
+            let dark: Bool
+            let highContrast: Bool
+            let tint: UIColor?
+            let expectLightSymbol: Bool
+        }
+
+        let navy = UIColor(red: 10.0 / 255.0, green: 48.0 / 255.0, blue: 105.0 / 255.0, alpha: 1)
+        let variants: [Variant] = [
+            Variant(name: "light-default", dark: false, highContrast: false, tint: nil, expectLightSymbol: true),
+            Variant(name: "dark-default", dark: true, highContrast: false, tint: nil, expectLightSymbol: false),
+            Variant(name: "light-contrast", dark: false, highContrast: true, tint: nil, expectLightSymbol: true),
+            Variant(name: "dark-contrast", dark: true, highContrast: true, tint: nil, expectLightSymbol: false),
+            Variant(name: "light-yellow", dark: false, highContrast: false, tint: .systemYellow, expectLightSymbol: false),
+            Variant(name: "dark-yellow", dark: true, highContrast: false, tint: .systemYellow, expectLightSymbol: false),
+            Variant(name: "dark-navy", dark: true, highContrast: false, tint: navy, expectLightSymbol: true),
+        ]
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        for variant in variants {
+            let bar = KeyboardFormattingBar(commands: commands, perform: { _ in }, attach: { _ in })
+                .frame(width: 390, alignment: .leading)
+                .background(variant.dark ? Color.black : Color.white)
+                .tint(variant.tint.map(Color.init(uiColor:)))
+            let host = UIHostingController(rootView: bar)
+            host.safeAreaRegions = []
+            host.sizingOptions = .intrinsicContentSize
+            host.overrideUserInterfaceStyle = variant.dark ? .dark : .light
+            host.traitOverrides.accessibilityContrast = variant.highContrast ? .high : .normal
+
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 200, width: 390, height: 52)
+            window.backgroundColor = variant.dark ? .black : .white
+            window.overrideUserInterfaceStyle = variant.dark ? .dark : .light
+            window.traitOverrides.accessibilityContrast = variant.highContrast ? .high : .normal
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+
+            for _ in 0..<5 {
+                window.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(60))
+            }
+            host.view.layoutIfNeeded()
+
+            let size = window.bounds.size
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scene.screen.scale
+            format.opaque = true
+            let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let cgImage = try #require(image.cgImage)
+            let scale = cgImage.width / Int(size.width)
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            var pixels = [UInt8](repeating: 0, count: cgImage.width * cgImage.height * 4)
+            let context = try #require(CGContext(
+                data: &pixels,
+                width: cgImage.width,
+                height: cgImage.height,
+                bitsPerComponent: 8,
+                bytesPerRow: cgImage.width * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+            let snapshot = BitmapSnapshot(width: cgImage.width, height: cgImage.height, pixels: pixels)
+
+            // Layout horizontally: 8 (outer pad) + 6 (scroll pad) + 44 (heading) + 44 (bold) => bold center at x = 80pt.
+            // Vertically centered in the 44pt bar above the 8pt bottom padding.
+            // Sample fill in the lower ring of the 34pt button circle (y = 33pt), below the glass top highlight and glyph.
+            let boldCenterX = 80 * scale
+            let headingCenterX = 36 * scale
+            let barMidY = 22 * scale
+            let fillSampleY = barMidY + 11 * scale
+
+            func rgb(_ p: (UInt8, UInt8, UInt8)) -> RGB {
+                RGB(red: Double(p.0) / 255, green: Double(p.1) / 255, blue: Double(p.2) / 255)
+            }
+
+            let fillSample = snapshot.pixel(x: boldCenterX, y: fillSampleY)
+            let capsuleSample = snapshot.pixel(x: headingCenterX, y: fillSampleY)
+            let fillContrastVsCapsule = rgb(fillSample).contrast(with: rgb(capsuleSample))
+            #expect(fillContrastVsCapsule > 1.2, "\(variant.name): active button fill \(fillSample) should stand out from capsule \(capsuleSample)")
+
+            var bestSymbolPixel = fillSample
+            var bestContrast = 1.0
+            for y in (barMidY - 8 * scale)...(barMidY + 8 * scale) {
+                for x in (boldCenterX - 8 * scale)...(boldCenterX + 8 * scale) {
+                    let p = snapshot.pixel(x: x, y: y)
+                    let c = rgb(p).contrast(with: rgb(fillSample))
+                    if c > bestContrast {
+                        bestContrast = c
+                        bestSymbolPixel = p
+                    }
+                }
+            }
+            #expect(bestContrast >= 3.0, "\(variant.name): active symbol \(bestSymbolPixel) lacks 3:1 contrast over fill \(fillSample) (ratio=\(bestContrast))")
+            if variant.expectLightSymbol {
+                #expect(bestSymbolPixel.0 > 190 && bestSymbolPixel.1 > 190 && bestSymbolPixel.2 > 190,
+                        "\(variant.name): expected white/light symbol over fill \(fillSample), got \(bestSymbolPixel)")
+            } else {
+                #expect(bestSymbolPixel.0 < 80 && bestSymbolPixel.1 < 80 && bestSymbolPixel.2 < 80,
+                        "\(variant.name): expected dark symbol over fill \(fillSample), got \(bestSymbolPixel)")
+            }
+
+            // Inactive heading button symbol contrasts against the capsule background and stays neutral primary ink.
+            var bestInactivePixel = capsuleSample
+            var bestInactiveContrast = 1.0
+            for y in (barMidY - 8 * scale)...(barMidY + 8 * scale) {
+                for x in (headingCenterX - 11 * scale)...(headingCenterX + 11 * scale) {
+                    let p = snapshot.pixel(x: x, y: y)
+                    let c = rgb(p).contrast(with: rgb(capsuleSample))
+                    if c > bestInactiveContrast {
+                        bestInactiveContrast = c
+                        bestInactivePixel = p
+                    }
+                }
+            }
+            #expect(bestInactiveContrast >= 3.0, "\(variant.name): inactive symbol \(bestInactivePixel) lacks 3:1 contrast over capsule \(capsuleSample) (ratio=\(bestInactiveContrast))")
+        }
+    }
+
+    @Test("A formatting control keeps native selection and its shared toolbar background", arguments: [false, true])
+    func formattingSelectionKeepsSharedToolbarBackground(active: Bool) throws {
+        let commands = EditorCommands()
+        commands.activeCommands = active ? [.bold] : []
+        let host = UIHostingController(rootView: NavigationStack {
+            Color.white
+                .toolbar { FormattingToolbarContent(commands: commands) }
+                .toolbarRole(.editor)
+        })
+        host.traitOverrides.horizontalSizeClass = .regular
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 1100, height: 300)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        window.layoutIfNeeded()
+        host.view.layoutIfNeeded()
+
+        func controllers(in controller: UIViewController) -> [UIViewController] {
+            [controller] + controller.children.flatMap { controllers(in: $0) }
+        }
+        let items = controllers(in: host).flatMap { controller in
+            let item = controller.navigationItem
+            return item.centerItemGroups.flatMap(\.barButtonItems)
+                + (item.leftBarButtonItems ?? []) + (item.rightBarButtonItems ?? [])
+        }
+        let bold = try #require(items.first { $0.title == "Bold" || $0.accessibilityLabel == "Bold" })
+        #expect(bold.isSelected == active)
+        #expect(bold.sharesBackground)
+        #expect(!bold.hidesSharedBackground)
+    }
+
+    @Test("iPad formatting toolbar active button contrasts with tint and inactive buttons stay primary across appearances and custom tints")
+    func ipadFormattingToolbarContrastsAcrossAppearances() async throws {
+        let commands = EditorCommands()
+        commands.activeCommands = [.bold]
+
+        struct Variant {
+            let name: String
+            let dark: Bool
+            let highContrast: Bool
+            let tint: UIColor?
+        }
+
+        let navy = UIColor(red: 10.0 / 255.0, green: 48.0 / 255.0, blue: 105.0 / 255.0, alpha: 1)
+        let variants: [Variant] = [
+            Variant(name: "light-default", dark: false, highContrast: false, tint: nil),
+            Variant(name: "dark-default", dark: true, highContrast: false, tint: nil),
+            Variant(name: "light-contrast", dark: false, highContrast: true, tint: nil),
+            Variant(name: "dark-contrast", dark: true, highContrast: true, tint: nil),
+            Variant(name: "light-yellow", dark: false, highContrast: false, tint: .systemYellow),
+            Variant(name: "dark-yellow", dark: true, highContrast: false, tint: .systemYellow),
+            Variant(name: "dark-navy", dark: true, highContrast: false, tint: navy),
+        ]
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        for variant in variants {
+            let root = NavigationStack {
+                Color(variant.dark ? .black : .white)
+                    .toolbar {
+                        FormattingToolbarContent(commands: commands, isEnabled: true)
+                    }
+                    .toolbarRole(.editor)
+            }
+            .tint(variant.tint.map(Color.init(uiColor:)))
+
+            let host = UIHostingController(rootView: root)
+            host.overrideUserInterfaceStyle = variant.dark ? .dark : .light
+            host.traitOverrides.accessibilityContrast = variant.highContrast ? .high : .normal
+            host.traitOverrides.horizontalSizeClass = .regular
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 900, height: 140)
+            window.overrideUserInterfaceStyle = variant.dark ? .dark : .light
+            window.traitOverrides.accessibilityContrast = variant.highContrast ? .high : .normal
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            for _ in 0..<5 {
+                window.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(60))
+            }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 2
+            format.opaque = true
+            let image = UIGraphicsImageRenderer(size: window.bounds.size, format: format).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let cgImage = try #require(image.cgImage)
+            let scale = cgImage.width / Int(window.bounds.width)
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            var pixels = [UInt8](repeating: 0, count: cgImage.width * cgImage.height * 4)
+            let context = try #require(CGContext(
+                data: &pixels,
+                width: cgImage.width,
+                height: cgImage.height,
+                bitsPerComponent: 8,
+                bytesPerRow: cgImage.width * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+            let snapshot = BitmapSnapshot(width: cgImage.width, height: cgImage.height, pixels: pixels)
+
+            func rgb(_ p: (UInt8, UInt8, UInt8)) -> RGB {
+                RGB(red: Double(p.0) / 255, green: Double(p.1) / 255, blue: Double(p.2) / 255)
+            }
+
+            @MainActor func barButtonFrames(in view: UIView) -> [CGRect] {
+                let name = String(describing: type(of: view))
+                let own = name.contains("_UIButtonBarButton") ? [view.convert(view.bounds, to: window)] : []
+                return own + view.subviews.flatMap(barButtonFrames(in:))
+            }
+            let buttons = barButtonFrames(in: window).sorted { $0.minX < $1.minX }
+            try #require(buttons.count >= 3, "\(variant.name): expected >= 3 toolbar buttons, got \(buttons.count)")
+            let headingFrame = buttons[0]
+            let boldFrame = buttons[1]
+            let moreFrame = buttons[buttons.count - 1]
+            let boldCenterX = Int(boldFrame.midX.rounded()) * scale
+            let headingCenterX = Int(headingFrame.midX.rounded()) * scale
+            let moreCenterX = Int(moreFrame.midX.rounded()) * scale
+            let barCenterY = Int(boldFrame.midY.rounded()) * scale
+
+            let fillSample = snapshot.pixel(x: boldCenterX, y: barCenterY + 11 * scale)
+            let capsuleSample = snapshot.pixel(x: headingCenterX, y: barCenterY + 14 * scale)
+            #expect(rgb(fillSample).contrast(with: rgb(capsuleSample)) > 1.2,
+                    "\(variant.name): active fill \(fillSample) should stand out from toolbar capsule \(capsuleSample)")
+
+            var bestSymbol = fillSample
+            var bestContrast = 1.0
+            for y in (barCenterY - 8 * scale)...(barCenterY + 8 * scale) {
+                for x in (boldCenterX - 12 * scale)...(boldCenterX + 12 * scale) {
+                    let p = snapshot.pixel(x: x, y: y)
+                    let c = rgb(p).contrast(with: rgb(fillSample))
+                    if c > bestContrast {
+                        bestContrast = c
+                        bestSymbol = p
+                    }
+                }
+            }
+            #expect(bestContrast >= 3.0, "\(variant.name): active symbol \(bestSymbol) lacks 3:1 contrast over fill \(fillSample) (ratio=\(bestContrast))")
+            // The native toggle chooses symbol ink; contrast remains the contract.
+
+            // Inactive Heading and More buttons keep neutral .primary ink >= 3:1 over toolbar background.
+            for (label, cx) in [("Heading", headingCenterX), ("More", moreCenterX)] {
+                var bestInactive = capsuleSample
+                var inactiveContrast = 1.0
+                for y in (barCenterY - 8 * scale)...(barCenterY + 8 * scale) {
+                    for x in (cx - 16 * scale)...(cx + 16 * scale) {
+                        let p = snapshot.pixel(x: x, y: y)
+                        let c = rgb(p).contrast(with: rgb(capsuleSample))
+                        if c > inactiveContrast {
+                            inactiveContrast = c
+                            bestInactive = p
+                        }
+                    }
+                }
+                    #expect(inactiveContrast >= 3.0, "\(variant.name) \(label): inactive icon \(bestInactive) lacks 3:1 contrast over \(capsuleSample)")
             }
         }
     }
@@ -1526,6 +2693,84 @@ struct EditorPresentationTests {
         #expect(controller.textView.adjustedContentInset.bottom >= 34)
     }
 
+    @Test("The notes search field appears below the navigation title")
+    func notesSearchAppearsBelowNavigationTitle() throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let host = UIHostingController(rootView: NavigationSplitView(preferredCompactColumn: .constant(.content)) {
+            SidebarView(selection: .constant(.all), asksNewFolder: .constant(false))
+        } content: {
+            NavigationStack {
+                NoteListView(scope: .all, selectedNoteID: .constant(nil))
+            }
+        } detail: {
+            Color.clear
+        }.modelContainer(store).environment(SyncMonitor()))
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        window.layoutIfNeeded()
+        host.view.layoutIfNeeded()
+
+        func controllers(in controller: UIViewController) -> [UIViewController] {
+            [controller] + controller.children.flatMap { controllers(in: $0) }
+        }
+        let owner = try #require(controllers(in: host).first { $0.navigationItem.searchController != nil })
+        #expect(owner.navigationItem.searchBarPlacement == .stacked)
+        #expect(!owner.navigationItem.hidesSearchBarWhenScrolling)
+    }
+
+    @Test("Choosing a subfolder never selects its identifier as a note")
+    func choosingSubfolderDoesNotSelectANote() throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let library = Library(context: store.mainContext)
+        let parent = try library.createFolder(named: "Parent")
+        _ = try library.createFolder(named: "Child", in: parent)
+        try store.mainContext.save()
+        let host = UIHostingController(rootView: NavigationSplitView(preferredCompactColumn: .constant(.content)) {
+            Text("Sidebar")
+        } content: {
+            NavigationStack {
+                NoteListView(
+                    scope: .folder(parent.id),
+                    selectedNoteID: .constant(nil),
+                    listsSubfolders: true,
+                    folderPath: .constant([])
+                )
+                .navigationDestination(for: FolderLink.self) { _ in
+                    Text("Child")
+                }
+            }
+        } detail: {
+            Color.clear
+        }.modelContainer(store))
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        window.layoutIfNeeded()
+        host.view.layoutIfNeeded()
+
+        func collectionView(in view: UIView) -> UICollectionView? {
+            if let collection = view as? UICollectionView { return collection }
+            return view.subviews.lazy.compactMap { collectionView(in: $0) }.first
+        }
+        let list = try #require(collectionView(in: host.view))
+        #expect(list.numberOfSections > 0)
+        #expect(list.numberOfItems(inSection: 0) == 1)
+        let row = IndexPath(item: 0, section: 0)
+        let canSelect = list.delegate?.collectionView?(list, shouldSelectItemAt: row) ?? true
+        #expect(!canSelect, "Folder rows must not participate in the split view's note selection")
+    }
+
     @Test("Returning from a note in a long list on iPhone keeps the scroll position")
     func returningFromLastNoteInLongListPreservesScrollOffset() async throws {
         let store = try NotesStore.makeContainer(inMemory: true)
@@ -1701,6 +2946,176 @@ struct EditorPresentationTests {
         #expect(remaining.count == 1)
         #expect(remaining.first?.body == "# Existing Note\nKeep me.")
         #expect(remaining.allSatisfy { $0.deletedAt == nil })
+    }
+
+    @Test("Typing the first character on an empty prose line keeps the caret position and height unchanged")
+    func emptyProseLineCaretDoesNotJumpWhenTypingFirstCharacter() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        var settings = original
+        settings.lineHeight = 1.5
+        AppearanceModel.shared.settings = settings
+
+        func makeView(_ text: String) throws -> (UITextView, NSTextLayoutManager, NSTextContentStorage, LivePreviewController) {
+            let view = UITextView(usingTextLayoutManager: true)
+            view.frame = CGRect(x: 0, y: 0, width: 360, height: 500)
+            view.textContainerInset = .zero
+            view.typingAttributes = EditorTheme.bodyAttributes
+            view.attributedText = NSAttributedString(string: text, attributes: EditorTheme.bodyAttributes)
+            let manager = try #require(view.textLayoutManager)
+            let storage = try #require(manager.textContentManager as? NSTextContentStorage)
+            let preview = LivePreviewController(contentStorage: storage, layoutManager: manager)
+            preview.reload()
+            manager.ensureLayout(for: storage.documentRange)
+            view.layoutIfNeeded()
+            return (view, manager, storage, preview)
+        }
+
+        // Middle empty line: `"Line one\n\nLine three"` -> type `'a'` at offset 9.
+        let (emptyMidView, _, _, emptyMidPreview) = try makeView("Line one\n\nLine three")
+        let (typedMidView, _, _, typedMidPreview) = try makeView("Line one\na\nLine three")
+        defer { withExtendedLifetime((emptyMidPreview, typedMidPreview)) {} }
+
+        let emptyPos = try #require(emptyMidView.position(from: emptyMidView.beginningOfDocument, offset: 9))
+        let typedPos = try #require(typedMidView.position(from: typedMidView.beginningOfDocument, offset: 9))
+        let emptyCaret = emptyMidView.caretRect(for: emptyPos)
+        let typedCaret = typedMidView.caretRect(for: typedPos)
+        #expect(abs(emptyCaret.minY - typedCaret.minY) < 0.5)
+        #expect(abs(emptyCaret.height - typedCaret.height) < 0.5)
+
+        let line3Before = emptyMidView.caretRect(for: try #require(emptyMidView.position(from: emptyMidView.beginningOfDocument, offset: 10)))
+        let line3After = typedMidView.caretRect(for: try #require(typedMidView.position(from: typedMidView.beginningOfDocument, offset: 11)))
+        #expect(abs(line3Before.minY - line3After.minY) < 0.5)
+
+        // Trailing empty line at EOF: `"Line one\n"` -> `"Line one\na"`.
+        let (emptyEOFView, _, _, emptyEOFPreview) = try makeView("Line one\n")
+        let (typedEOFView, _, _, typedEOFPreview) = try makeView("Line one\na")
+        defer { withExtendedLifetime((emptyEOFPreview, typedEOFPreview)) {} }
+
+        let eofEmptyCaret = emptyEOFView.caretRect(for: emptyEOFView.endOfDocument)
+        let eofTypedPos = try #require(typedEOFView.position(from: typedEOFView.beginningOfDocument, offset: 9))
+        let eofTypedCaret = typedEOFView.caretRect(for: eofTypedPos)
+        #expect(abs(eofEmptyCaret.minY - eofTypedCaret.minY) < 0.5)
+        #expect(abs(eofEmptyCaret.height - eofTypedCaret.height) < 0.5)
+    }
+
+    @Test("Typing the first character on an empty line inside a code block keeps the caret height and line frame unchanged")
+    func emptyCodeLineCaretDoesNotJumpWhenTypingFirstCharacter() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        var settings = original
+        settings.lineHeight = 1.5
+        AppearanceModel.shared.settings = settings
+
+        func makeView(_ text: String) throws -> (UITextView, NSTextLayoutManager, NSTextContentStorage, LivePreviewController) {
+            let view = UITextView(usingTextLayoutManager: true)
+            view.frame = CGRect(x: 0, y: 0, width: 360, height: 500)
+            view.textContainerInset = .zero
+            view.typingAttributes = EditorTheme.bodyAttributes
+            view.attributedText = NSAttributedString(string: text, attributes: EditorTheme.bodyAttributes)
+            let manager = try #require(view.textLayoutManager)
+            let storage = try #require(manager.textContentManager as? NSTextContentStorage)
+            let preview = LivePreviewController(contentStorage: storage, layoutManager: manager)
+            preview.reload()
+            manager.ensureLayout(for: storage.documentRange)
+            view.layoutIfNeeded()
+            return (view, manager, storage, preview)
+        }
+
+        let (emptyView, _, _, emptyPreview) = try makeView("```swift\n\nlet x = 1\n```")
+        let (typedView, _, _, typedPreview) = try makeView("```swift\na\nlet x = 1\n```")
+        defer { withExtendedLifetime((emptyPreview, typedPreview)) {} }
+
+        let emptyPos = try #require(emptyView.position(from: emptyView.beginningOfDocument, offset: 9))
+        let typedPos = try #require(typedView.position(from: typedView.beginningOfDocument, offset: 9))
+        let emptyCaret = emptyView.caretRect(for: emptyPos)
+        let typedCaret = typedView.caretRect(for: typedPos)
+        #expect(abs(emptyCaret.minY - typedCaret.minY) < 0.5)
+        #expect(abs(emptyCaret.height - typedCaret.height) < 0.5)
+    }
+
+    @Test("Pressing Done at the end of a long note clears the accessory inset before the keyboard finishes hiding")
+    func pressingDoneAtEndOfLongNoteSettlesWithoutPostKeyboardShift() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let longBody = (0..<70).map { "Line \($0): some text in the note" }.joined(separator: "\n")
+        let longNote = Library(context: store.mainContext).createNote(body: longBody)
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+
+        func findNative(_ vc: UIViewController) -> NativeEditorViewController? {
+            if let c = vc as? NativeEditorViewController { return c }
+            return vc.children.lazy.compactMap { findNative($0) }.first
+        }
+
+        // Test both software-sized keyboard + accessory bar and accessory-only dismissal.
+        for useSoftwareKeyboardHeight in [true, false] {
+            var didShow = false
+            var didHide = false
+            let showObs = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { _ in
+                didShow = true
+            }
+            let hideObs = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { _ in
+                didHide = true
+            }
+            defer {
+                NotificationCenter.default.removeObserver(showObs)
+                NotificationCenter.default.removeObserver(hideObs)
+            }
+
+            let host = UIHostingController(rootView: NavigationStack {
+                NoteDetailView(id: longNote.id)
+            }.modelContainer(store).environment(SyncMonitor()))
+            let window = UIWindow(windowScene: scene)
+            window.frame = scene.coordinateSpace.bounds
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+
+            for _ in 0..<15 {
+                window.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(50))
+                if findNative(host) != nil { break }
+            }
+            let native = try #require(findNative(host))
+            let tv = native.textView
+            if useSoftwareKeyboardHeight {
+                tv.inputView = UIInputView(frame: CGRect(x: 0, y: 0, width: window.bounds.width, height: 300), inputViewStyle: .keyboard)
+            }
+
+            try await Task.sleep(for: .milliseconds(150))
+            let end = tv.endOfDocument
+            tv.selectedTextRange = tv.textRange(from: end, to: end)
+            _ = tv.becomeFirstResponder()
+            for _ in 0..<40 where !didShow {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            try await Task.sleep(for: .milliseconds(150))
+
+            #expect(tv.contentInset.bottom > NativeEditorViewController.endOfNoteSpace)
+
+            _ = tv.endEditing(true)
+            for _ in 0..<40 where !didHide {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(didHide)
+
+            let offsetAtDidHide = tv.contentOffset.y
+            let insetAtDidHide = tv.contentInset.bottom
+            let presAtDidHide = tv.layer.presentation()?.bounds.origin.y ?? offsetAtDidHide
+
+            // Wait well past dismissal; no post-hide inset drop or scroll shift may occur.
+            try await Task.sleep(for: .milliseconds(300))
+            native.view.setNeedsLayout()
+            native.view.layoutIfNeeded()
+
+            #expect(insetAtDidHide == NativeEditorViewController.endOfNoteSpace)
+            #expect(tv.contentInset.bottom == NativeEditorViewController.endOfNoteSpace)
+            #expect(abs(presAtDidHide - offsetAtDidHide) < 1.0)
+            #expect(abs(tv.contentOffset.y - offsetAtDidHide) < 0.5)
+        }
     }
     #endif
 
@@ -2200,6 +3615,107 @@ struct EditorPresentationTests {
         #expect(copyButtonHosts(in: textView).count == 2)
         #endif
     }
+
+    #if os(macOS)
+    @Test("Typing the first character on an empty prose line keeps macOS line fragment bounds and caret height unchanged")
+    func macEmptyProseLineCaretDoesNotJumpWhenTypingFirstCharacter() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        var settings = original
+        settings.lineHeight = 1.5
+        AppearanceModel.shared.settings = settings
+
+        func makeView(_ text: String) throws -> (NSTextView, NSTextLayoutManager, NSTextContentStorage, LivePreviewController) {
+            let storage = NSTextContentStorage()
+            let manager = NSTextLayoutManager()
+            storage.addTextLayoutManager(manager)
+            let container = NSTextContainer(size: CGSize(width: 360, height: 1000))
+            manager.textContainer = container
+            let view = NSTextView(frame: CGRect(x: 0, y: 0, width: 360, height: 500), textContainer: container)
+            view.defaultParagraphStyle = EditorTheme.bodyParagraphStyle
+            view.typingAttributes = EditorTheme.bodyAttributes
+            view.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: EditorTheme.bodyAttributes))
+            let preview = LivePreviewController(contentStorage: storage, layoutManager: manager)
+            preview.reload()
+            manager.ensureLayout(for: manager.documentRange)
+            return (view, manager, storage, preview)
+        }
+
+        let (emptyMidView, emptyMidMgr, emptyMidSt, emptyMidPreview) = try makeView("Line one\n\nLine three")
+        let (typedMidView, typedMidMgr, typedMidSt, typedMidPreview) = try makeView("Line one\na\nLine three")
+        defer { withExtendedLifetime((emptyMidPreview, typedMidPreview)) {} }
+
+        let emptyLoc = try #require(emptyMidSt.location(emptyMidSt.documentRange.location, offsetBy: 9))
+        let typedLoc = try #require(typedMidSt.location(typedMidSt.documentRange.location, offsetBy: 9))
+        let emptyFrag = try #require(emptyMidMgr.textLayoutFragment(for: emptyLoc))
+        let typedFrag = try #require(typedMidMgr.textLayoutFragment(for: typedLoc))
+        let emptyLineBounds = try #require(emptyFrag.textLineFragments.first?.typographicBounds)
+        let typedLineBounds = try #require(typedFrag.textLineFragments.first?.typographicBounds)
+
+        #expect(abs(emptyLineBounds.minY - typedLineBounds.minY) < 0.5)
+        #expect(abs(emptyLineBounds.height - typedLineBounds.height) < 0.5)
+
+        var emptyActual = NSRange()
+        var typedActual = NSRange()
+        let emptyCaret = emptyMidView.firstRect(forCharacterRange: NSRange(location: 9, length: 0), actualRange: &emptyActual)
+        let typedCaret = typedMidView.firstRect(forCharacterRange: NSRange(location: 9, length: 0), actualRange: &typedActual)
+        #expect(abs(emptyCaret.height - typedCaret.height) < 0.5)
+
+        let (_, _, _, emptyEOFPreview) = try makeView("Line one\n")
+        let (_, typedEOFMgr, typedEOFSt, typedEOFPreview) = try makeView("Line one\na")
+        defer { withExtendedLifetime((emptyEOFPreview, typedEOFPreview)) {} }
+        let eofTypedLoc = try #require(typedEOFSt.location(typedEOFSt.documentRange.location, offsetBy: 9))
+        let eofTypedFrag = try #require(typedEOFMgr.textLayoutFragment(for: eofTypedLoc))
+        let eofTypedLineBounds = try #require(eofTypedFrag.textLineFragments.first?.typographicBounds)
+        #expect(abs(eofTypedLineBounds.minY) < 0.5)
+        #expect(abs(eofTypedLineBounds.height - emptyLineBounds.height) < 0.5)
+    }
+
+    @Test("Typing the first character on an empty line inside a code block keeps macOS line fragment bounds unchanged")
+    func macEmptyCodeLineCaretDoesNotJumpWhenTypingFirstCharacter() throws {
+        let original = AppearanceModel.shared.settings
+        defer { AppearanceModel.shared.settings = original }
+        var settings = original
+        settings.lineHeight = 1.5
+        AppearanceModel.shared.settings = settings
+
+        func makeView(_ text: String) throws -> (NSTextView, NSTextLayoutManager, NSTextContentStorage, LivePreviewController) {
+            let storage = NSTextContentStorage()
+            let manager = NSTextLayoutManager()
+            storage.addTextLayoutManager(manager)
+            let container = NSTextContainer(size: CGSize(width: 360, height: 1000))
+            manager.textContainer = container
+            let view = NSTextView(frame: CGRect(x: 0, y: 0, width: 360, height: 500), textContainer: container)
+            view.defaultParagraphStyle = EditorTheme.bodyParagraphStyle
+            view.typingAttributes = EditorTheme.bodyAttributes
+            view.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: EditorTheme.bodyAttributes))
+            let preview = LivePreviewController(contentStorage: storage, layoutManager: manager)
+            preview.reload()
+            manager.ensureLayout(for: manager.documentRange)
+            return (view, manager, storage, preview)
+        }
+
+        let (emptyView, emptyMgr, emptySt, emptyPreview) = try makeView("```swift\n\nlet x = 1\n```")
+        let (typedView, typedMgr, typedSt, typedPreview) = try makeView("```swift\na\nlet x = 1\n```")
+        defer { withExtendedLifetime((emptyPreview, typedPreview)) {} }
+
+        let emptyLoc = try #require(emptySt.location(emptySt.documentRange.location, offsetBy: 9))
+        let typedLoc = try #require(typedSt.location(typedSt.documentRange.location, offsetBy: 9))
+        let emptyFrag = try #require(emptyMgr.textLayoutFragment(for: emptyLoc))
+        let typedFrag = try #require(typedMgr.textLayoutFragment(for: typedLoc))
+        let emptyLineBounds = try #require(emptyFrag.textLineFragments.first?.typographicBounds)
+        let typedLineBounds = try #require(typedFrag.textLineFragments.first?.typographicBounds)
+
+        #expect(abs(emptyLineBounds.minY - typedLineBounds.minY) < 0.5)
+        #expect(abs(emptyLineBounds.height - typedLineBounds.height) < 0.5)
+
+        var emptyActual = NSRange()
+        var typedActual = NSRange()
+        let emptyCaret = emptyView.firstRect(forCharacterRange: NSRange(location: 9, length: 0), actualRange: &emptyActual)
+        let typedCaret = typedView.firstRect(forCharacterRange: NSRange(location: 9, length: 0), actualRange: &typedActual)
+        #expect(abs(emptyCaret.height - typedCaret.height) < 0.5)
+    }
+    #endif
 }
 
 #if os(macOS)
@@ -2805,3 +4321,18 @@ struct DesktopBehaviorTests {
 }
 #endif
 
+#if canImport(UIKit)
+private extension UITraitCollection {
+    /// A color as 8-bit sRGB for these traits, which carry the level a sheet gives (elevated), unlike a bare style.
+    func resolvedRGB(_ color: UIColor) -> (UInt8, UInt8, UInt8) {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var components: [CGFloat] = [0, 0, 0, 1]
+        if let converted = color.resolvedColor(with: self).cgColor.converted(to: colorSpace, intent: .defaultIntent, options: nil),
+           let values = converted.components, values.count >= 3 {
+            components = values
+        }
+        func byte(_ value: CGFloat) -> UInt8 { UInt8((max(0, min(1, value)) * 255).rounded()) }
+        return (byte(components[0]), byte(components[1]), byte(components[2]))
+    }
+}
+#endif

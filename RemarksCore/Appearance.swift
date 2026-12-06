@@ -149,10 +149,11 @@ extension CodeTheme {
         )
     )
 
-    /// Monokai's classic dark palette, with the same hues deepened for light mode.
+    /// Monokai's classic dark palette on a darker surface than the original #272822, with the same hues deepened for light mode.
+    /// The surface stays lighter than black and darker than the Mac editor's #1E1E1E, so the card shows on both.
     public static let monokai = CodeTheme(
         id: "monokai", name: "Monokai",
-        background: ThemeColor(light: 0xFAFAF5, dark: 0x272822),
+        background: ThemeColor(light: 0xFAFAF5, dark: 0x121310),
         text: ThemeColor(light: 0x272822, dark: 0xF8F8F2),
         tokens: tokens(
             comment: (0x6E6A58, 0xA39F8A), string: (0x7A6E00, 0xE6DB74), keyword: (0xD4155F, 0xFF5C93),
@@ -162,7 +163,20 @@ extension CodeTheme {
         )
     )
 
-    public static let builtIn: [CodeTheme] = [.standard, .github, .monokai]
+    /// Synthwave-inspired neon syntax on a deep purple surface in Dark Mode that lets the glow stand out, with deeper hues on a neutral surface in light appearance.
+    public static let synthwave = CodeTheme(
+        id: "synthwave", name: "Synthwave",
+        background: ThemeColor(light: 0xF2F2F7, dark: 0x2B2140),
+        text: ThemeColor(light: 0x292334, dark: 0xF4EEFF),
+        tokens: tokens(
+            comment: (0x696176, 0xAAA1B8), string: (0x006B50, 0x72F1B8), keyword: (0xA12579, 0xFF7EDB),
+            number: (0x855300, 0xF9F871), type: (0x00677B, 0x36F9F6), function: (0x6C36AC, 0xC9A3FF),
+            attribute: (0x9A3C17, 0xFFAB70), constant: (0x855300, 0xF9F871), property: (0x00677B, 0x36F9F6),
+            variable: (0x292334, 0xF4EEFF)
+        )
+    )
+
+    public static let builtIn: [CodeTheme] = [.standard, .github, .monokai, .synthwave]
 
     /// The built-in theme with this id, or the standard theme if it is unknown (for example from a newer app version).
     public static func builtIn(id: String) -> CodeTheme {
@@ -279,5 +293,20 @@ public final class AppearanceStorage {
         guard let data = try? JSONEncoder().encode(settings.clamped()) else { return }
         local.set(data, forKey: Self.key)
         cloud?.set(data, forKey: Self.key)
+    }
+}
+
+/// Which color a list marker takes. A bullet is a graphic mark, so the accent color is used when it has the 3:1 contrast
+/// that non-text marks need; otherwise the marker keeps the secondary color. With Increase Contrast it is the primary
+/// text color. Pure, so the rule is tested without any UI.
+public enum ListMarkerTint: Equatable, Sendable {
+    case accent, secondary, primary
+
+    /// WCAG minimum contrast for graphical objects.
+    public static let minimumBulletContrast = 3.0
+
+    public static func bullet(accent: RGB, background: RGB, increaseContrast: Bool) -> ListMarkerTint {
+        if increaseContrast { return .primary }
+        return accent.contrast(with: background) >= minimumBulletContrast ? .accent : .secondary
     }
 }

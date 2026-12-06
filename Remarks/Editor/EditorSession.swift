@@ -21,6 +21,8 @@ final class EditorSession {
         let setEditable: (Bool) -> Void
         /// Puts the caret in the editor, for a new empty note.
         let focus: () -> Void
+        /// Gives up the keyboard.
+        var endEditing: () -> Void = {}
         /// Pixels per point of the screen the editor is on, so pictures are cached at the size they are drawn at.
         var displayScale: () -> CGFloat = { 2 }
     }
@@ -73,11 +75,16 @@ final class EditorSession {
     func attach(host: Host, textLayoutManager: NSTextLayoutManager?) {
         self.host = host
         self.textLayoutManager = textLayoutManager
-        catalog.onImageDecoded = { [weak self] id in
-            self?.preview?.invalidateAttachment(id)
+        catalog.onImageDecoded = { [weak self] id, needsLayout in
+            if needsLayout {
+                self?.preview?.invalidateAttachment(id)
+            } else {
+                self?.preview?.redrawAttachment(id)
+            }
         }
         configurePreviewIfNeeded()
         load()
+        installUndoCommands()
     }
 
     /// Flushes any pending edits and tears down observers, preview delegates, and caches.
@@ -90,6 +97,7 @@ final class EditorSession {
         preview = nil
         onPreviewChanged?(nil)
         commands?.activeCommands = []
+        removeUndoCommands()
         catalog.reset()
         host = nil
         pendingAppearance = nil
@@ -211,6 +219,7 @@ final class EditorSession {
             host.setText(body)
         }
         host.undoManager()?.removeAllActions()
+        updateUndoState()
         baseBody = body
         hasPendingEdits = false
         syncEditability()
@@ -328,10 +337,48 @@ final class EditorSession {
                     guard !Task.isCancelled else { return }
                     // Native undo may finish without a synchronous text-view delegate callback.
                     self?.textDidChange()
+                    self?.updateUndoState()
                 }
             }
             undoObserverTasks.append(task)
         }
+        // A finished edit is what makes Undo available, and it is not an undo or a redo.
+        let closing = Task { @MainActor [weak self, weak manager] in
+            guard let manager else { return }
+            for await _ in NotificationCenter.default.notifications(named: .NSUndoManagerDidCloseUndoGroup, object: manager) {
+                guard !Task.isCancelled else { return }
+                self?.updateUndoState()
+            }
+        }
+        undoObserverTasks.append(closing)
+    }
+
+    /// Lets the navigation bar's Undo, Redo and Done reach the text view, and starts following its undo manager.
+    private func installUndoCommands() {
+        guard let commands else { return }
+        commands.undoHandler = { [weak self] in self?.host?.undoManager()?.undo() }
+        commands.redoHandler = { [weak self] in self?.host?.undoManager()?.redo() }
+        commands.endEditingHandler = { [weak self] in self?.host?.endEditing() }
+        observeUndoManager()
+        updateUndoState()
+    }
+
+    private func removeUndoCommands() {
+        guard let commands else { return }
+        commands.undoHandler = nil
+        commands.redoHandler = nil
+        commands.endEditingHandler = nil
+        commands.canUndo = false
+        commands.canRedo = false
+    }
+
+    private func updateUndoState() {
+        guard let commands else { return }
+        let manager = host?.undoManager()
+        let canUndo = manager?.canUndo == true
+        let canRedo = manager?.canRedo == true
+        if commands.canUndo != canUndo { commands.canUndo = canUndo }
+        if commands.canRedo != canRedo { commands.canRedo = canRedo }
     }
 
     func textDidChange() {
@@ -340,6 +387,7 @@ final class EditorSession {
         preview?.flushPendingRedrawIfNeeded()
         observeUndoManager()
         updateActiveCommands()
+        updateUndoState()
         scheduleSave()
     }
 

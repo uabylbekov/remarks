@@ -64,3 +64,13 @@ Cost is linear in code size. Because we highlight per fenced block, a normal edi
 - A grammar-authoring guide and a test corpus per language.
 - Whether to add HTML, CSS, YAML, Markdown, Kotlin, Java, PHP, Ruby, TOML, and Dockerfile for v1. Each is an hour or so of grammar work plus tests, except HTML and Markdown, which need nesting.
 - Overlapping rules for lower-priority scopes, such as a type or function name inside a string, are already handled by the single pass.
+
+## Token coverage
+
+Besides comments, strings, numbers, keywords, types, and calls, the programming-language grammars (Swift, Python, JavaScript/TypeScript, Go, Rust, C/C++, SQL, Shell) also tag:
+
+- **Members** after a single `.` (and `->` in C) as `property`, never after `..` or `...` (ranges and spreads). A member call stays a `function`, and a keyword-looking member such as `.default` is not a keyword.
+- **Declared names** as `variable`: names after `let`/`var`/`const`, Go `:=` targets, Rust `let`, Python assignments and keyword arguments, Swift argument labels (only after `(` or `,`, so `case x:` and a ternary are not labels) and `$0`, JavaScript object keys and interface members, SQL parameters, and Shell assignments.
+- **Conventions**: SCREAMING_SNAKE_CASE as `constant`, primitive and `_t` types as `type`, Rust lifetimes and Shell options as `attribute`.
+
+There is no operator or punctuation scope. Adding one would change the shared scope list and every theme. Plain text, including operators, is not highlighted and does not glow.

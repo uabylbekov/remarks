@@ -16,7 +16,7 @@ menus, settings, and presentations. Do not replace this engine or change viewpor
 | Native text view | Selection, marked text, native input, scrolling and caret reveal | SwiftUI navigation |
 | TableViewRegistry | Stable SwiftUI table hosts, placement from TextKit geometry, cell bounds conversion, revealing focused cells through native scrolling | Keyboard height estimates or document mutation outside TextEdit |
 | CodeCopyButtonRegistry | Hosted SwiftUI `CodeCopyButton` controls positioned from TextKit opening-row geometry, stable block identity, and transient copied feedback | Source mutation, selection, undo, or persistence |
-| EditorCommandCatalog | Discoverable formatting commands shared across iOS toolbar surfaces | Executing commands or saving notes |
+| EditorCommandCatalog | The one ordered list of formatting controls (first group, then More, Attach included) that the Mac toolbar, the iPad navigation bar and the iPhone keyboard bar all draw from | Executing commands or saving notes |
 | SwiftUI detail view | Querying the selected note and giving EditorContainer its note identity | Editor chrome, text view content insets, keyboard frame calculations |
 
 ## Stable contracts
@@ -40,12 +40,17 @@ menus, settings, and presentations. Do not replace this engine or change viewpor
    is no outer ScrollView, keyboard notification handling, or toolbar-height constant.
 5. Formatting is implemented by NotesCore TextEdit transactions and applied through the platform coordinator and
    EditorSession. Toolbar surfaces do not edit the model directly.
-6. On iOS every formatting command and the attachment menu are in one place, the bar above the keyboard: a scrolling
-   glass capsule built from EditorCommandCatalog with a separate Hide Keyboard button, floating with a gap above the
-   keyboard. It is SwiftUI (`KeyboardFormattingBar`) hosted as the text view's input accessory, because a UIKit text view
-   has no SwiftUI focus for `.keyboard`. The accessory reports its own fitting height and uses a flexible-height
-   autoresizing mask, so a zero frame cannot pin it flat. The navigation bar carries only the note's menu. The Mac
-   keeps its window toolbar.
+6. On iOS one column wide, every formatting command and the attachment menu are in the bar above the keyboard: a
+   scrolling glass capsule built from EditorCommandCatalog, floating with a gap above the keyboard. It is SwiftUI
+   (`KeyboardFormattingBar`) hosted as the text view's input accessory, because a UIKit text view has no SwiftUI focus
+   for `.keyboard`. The accessory reports its own fitting height and uses a flexible-height autoresizing mask, so a zero
+   frame cannot pin it flat. At regular width (iPad, wide windows) there is no keyboard bar: `MarkdownUITextView` drops
+   the accessory and picks it up again as the horizontal size class changes, and the navigation bar has the formatting
+   buttons (`FormattingToolbarContent`, in the middle of the bar through `.toolbarRole(.editor)`). On iOS at every width
+   the navigation bar also has Undo, Redo and the note's menu, and a Done button while the keyboard is up. They reach
+   the text view through `EditorCommands` (`undo()`, `redo()`, `endEditing()`, and `canUndo`, `canRedo`, `isEditing`),
+   which `EditorSession` keeps current from the text view's undo manager. The Mac keeps its window toolbar and has no
+   Undo, Redo or Done: the Edit menu covers them.
 7. Document toolbar commands are disabled while a table cell owns input. Cell editing
    must never accidentally apply a command to the document’s previous selection.
 8. A note switch replaces the editor identity. Composition is not interrupted by appearance or model updates.
