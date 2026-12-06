@@ -4,6 +4,18 @@ import SwiftData
 import RemarksCore
 import UniformTypeIdentifiers
 
+extension AttachmentSource {
+    /// The places this device can add an attachment from. The camera is offered only where there is one.
+    static var available: [AttachmentSource] {
+        #if os(iOS)
+        let hasCamera = UIImagePickerController.isSourceTypeAvailable(.camera)
+        return [.photoLibrary] + (hasCamera ? [.camera] : []) + [.file]
+        #else
+        return [.photoLibrary, .file]
+        #endif
+    }
+}
+
 /// The ways to add an attachment to the open note: the photo library, the camera, files, and drag and drop.
 /// The editor's toolbar (or keyboard bar) asks for a source through `EditorCommands`, and this shows the matching
 /// picker, stores the result with `AttachmentStore`, and puts the Markdown at the caret.
@@ -38,7 +50,7 @@ struct AttachmentPickers: ViewModifier {
                 let files = commands.pastedFiles
                 commands.pastedFiles = []
                 guard canAcceptAttachments else { return }
-                files.forEach { add(data: $0.data, fileName: $0.fileName, type: $0.type) }
+                startImport(files.map { ($0.data, $0.fileName, $0.type) })
             }
             .onChange(of: commands.pastedFileURLs.count) {
                 guard !commands.pastedFileURLs.isEmpty else { return }
@@ -82,7 +94,7 @@ struct AttachmentPickers: ViewModifier {
                     #if os(iOS)
                     Color.clear
                         .fullScreenCover(isPresented: $showsCamera) {
-                            CameraPicker { data in add(data: data, fileName: "Photo.jpg", type: .jpeg) }
+                            CameraPicker { data in startImport([(data, "Photo.jpg", .jpeg)]) }
                                 .ignoresSafeArea()
                         }
                     #endif
@@ -118,15 +130,32 @@ struct AttachmentPickers: ViewModifier {
 
     // MARK: Adding
 
-    private func add(data: Data, fileName: String, type: UTType?) {
+    /// Several files added together go in the order given, and leaving the note cancels what has not been added yet.
+    private func startImport(_ files: [(data: Data, fileName: String, type: UTType?)]) {
+        guard canAcceptAttachments, !files.isEmpty else { return }
+        let token = UUID()
+        importTasks[token] = Task {
+            defer { importTasks[token] = nil }
+            for file in files {
+                guard !Task.isCancelled else { return }
+                await add(data: file.data, fileName: file.fileName, type: file.type)
+            }
+        }
+    }
+
+    /// Downscaling a photo takes long enough to freeze typing, so it runs off the main thread; only storing the result and
+    /// inserting its link happens here.
+    private func add(data: Data, fileName: String, type: UTType?) async {
         guard canAcceptAttachments else { return }
+        let targetNoteID = note.id
+        let typeIdentifier = (type ?? .data).identifier
         do {
-            let attachment = try AttachmentStore(context: context).add(
-                data: data,
-                fileName: fileName,
-                typeIdentifier: (type ?? .data).identifier,
-                to: note
-            )
+            let prepared = try await Task.detached(priority: .userInitiated) {
+                try AttachmentStore.prepare(data: data, fileName: fileName, typeIdentifier: typeIdentifier)
+            }.value
+            // The note may have been closed, switched, or deleted while the photo was prepared.
+            guard !Task.isCancelled, canAcceptAttachments, note.id == targetNoteID else { return }
+            let attachment = try AttachmentStore(context: context).insert(prepared, into: note)
             guard commands.insertBlock(AttachmentStore.markdown(for: attachment)) else {
                 context.delete(attachment)
                 errorMessage = AttachmentError.unreadable.localizedDescription
@@ -160,7 +189,7 @@ struct AttachmentPickers: ViewModifier {
                 guard canAcceptAttachments, note.id == targetNoteID else { return }
                 let type = photo.contentType ?? item.supportedContentTypes.first(where: { $0.conforms(to: .image) })
                 let fileExtension = type?.preferredFilenameExtension ?? "jpg"
-                add(data: photo.data, fileName: "Photo.\(fileExtension)", type: type ?? .jpeg)
+                await add(data: photo.data, fileName: "Photo.\(fileExtension)", type: type ?? .jpeg)
             } catch is CancellationError {
                 return
             } catch {
@@ -183,7 +212,7 @@ struct AttachmentPickers: ViewModifier {
                 guard !Task.isCancelled, canAcceptAttachments, note.id == targetNoteID else { return }
                 switch outcome {
                 case .success(let (data, fileName, type)):
-                    add(data: data, fileName: fileName, type: type)
+                    await add(data: data, fileName: fileName, type: type)
                 case .failure(let error):
                     errorMessage = error.localizedDescription
                 }

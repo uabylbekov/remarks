@@ -84,6 +84,15 @@ public struct PreparedImage: Sendable {
     public let pixelHeight: Int
 }
 
+/// A file ready to be stored in a note: images are already downscaled. Made by `AttachmentStore.prepare`.
+public struct PreparedAttachment: Sendable {
+    public let fileName: String
+    public let typeIdentifier: String
+    public let data: Data
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+}
+
 public enum ImagePreparation {
     /// Reads the image size, and downscales and re-encodes it when it is larger than the limit.
     /// Animated GIFs are kept as they are, because re-encoding would drop the animation.
@@ -207,6 +216,7 @@ public struct AttachmentStore {
     }
 
     /// Creates the attachment record for `data` and links it to `note`. The caller inserts `markdown(for:)` into the note.
+    /// This does the slow work on the calling thread; the editor calls `prepare` off the main thread and `insert` on it.
     /// - Throws: `AttachmentError` when the file is too big, the note has too many attachments, or the data is empty.
     @discardableResult
     public func add(
@@ -216,15 +226,23 @@ public struct AttachmentStore {
         to note: Note,
         now: Date = .now
     ) throws -> Attachment {
+        // Checked before the slow work, and again by `insert`.
         guard !data.isEmpty else { throw AttachmentError.unreadable }
         guard (note.attachments?.count ?? 0) < AttachmentLimits.maxPerNote else { throw AttachmentError.tooMany }
+        let prepared = try Self.prepare(data: data, fileName: fileName, typeIdentifier: typeIdentifier)
+        return try insert(prepared, into: note, now: now)
+    }
 
-        let isImage = UTType(typeIdentifier)?.conforms(to: .image) == true
+    /// The slow step of adding a file: reads an image and downscales and re-encodes it when it is large. It needs no model
+    /// context, so it can run off the main thread.
+    /// - Throws: `AttachmentError` when the data is empty, an image cannot be read, or the result is too big.
+    public static func prepare(data: Data, fileName: String, typeIdentifier: String) throws -> PreparedAttachment {
+        guard !data.isEmpty else { throw AttachmentError.unreadable }
         var stored = data
         var type = typeIdentifier
         var width = 0
         var height = 0
-        if isImage {
+        if UTType(typeIdentifier)?.conforms(to: .image) == true {
             guard let prepared = ImagePreparation.prepare(data, typeIdentifier: typeIdentifier) else {
                 throw AttachmentError.unreadable
             }
@@ -234,10 +252,17 @@ public struct AttachmentStore {
             height = prepared.pixelHeight
         }
         guard stored.count <= AttachmentLimits.maxFileBytes else { throw AttachmentError.tooLarge }
+        return PreparedAttachment(fileName: fileName, typeIdentifier: type, data: stored, pixelWidth: width, pixelHeight: height)
+    }
 
-        let attachment = Attachment(fileName: fileName, typeIdentifier: type, data: stored, now: now)
-        attachment.pixelWidth = width
-        attachment.pixelHeight = height
+    /// The quick step: creates the record for a prepared file and links it to `note`.
+    /// - Throws: `AttachmentError.tooMany` when the note already has the most attachments it can hold.
+    @discardableResult
+    public func insert(_ prepared: PreparedAttachment, into note: Note, now: Date = .now) throws -> Attachment {
+        guard (note.attachments?.count ?? 0) < AttachmentLimits.maxPerNote else { throw AttachmentError.tooMany }
+        let attachment = Attachment(fileName: prepared.fileName, typeIdentifier: prepared.typeIdentifier, data: prepared.data, now: now)
+        attachment.pixelWidth = prepared.pixelWidth
+        attachment.pixelHeight = prepared.pixelHeight
         attachment.note = note
         context.insert(attachment)
         return attachment
