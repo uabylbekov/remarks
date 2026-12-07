@@ -169,6 +169,7 @@ struct KeyboardFormattingBar: View {
     let commands: EditorCommands?
     let perform: (MarkdownCommand) -> Void
     let attach: (AttachmentSource) -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     private var formattingDisabled: Bool {
         commands?.isEditingTableCell == true || commands?.isReadOnly == true
@@ -188,9 +189,9 @@ struct KeyboardFormattingBar: View {
                                     if active {
                                         CommandButton(command, isActive: true, perform: perform)
                                             .buttonStyle(.borderedProminent)
-                                            // The tint is lighter in Dark Mode, so the symbol takes the background color: white
-                                            // in Light Mode, black in Dark Mode.
-                                            .foregroundStyle(Color(.systemBackground))
+                                            // The tint is lighter in Dark Mode, so the symbol takes black in Dark Mode
+                                            // and white in Light Mode.
+                                            .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
                                     } else {
                                         CommandButton(command, isActive: false, perform: perform)
                                             .tint(.primary)
