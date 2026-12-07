@@ -101,7 +101,7 @@ struct NoteActionsMenu: View {
         Binding(
             get: {
                 guard !note.isDeleted, note.modelContext != nil, !tag.isDeleted, tag.modelContext != nil else { return false }
-                return note.tags?.contains { $0 === tag } ?? false
+                return note.tags?.contains { !$0.isDeleted && $0.modelContext != nil && $0 === tag } ?? false
             },
             set: { isOn in
                 guard !tag.isDeleted, tag.modelContext != nil else { return }
@@ -117,9 +117,10 @@ struct NoteActionsMenu: View {
     }
 }
 
-/// Asks for a tag name and adds that tag to the note. Set the binding to the note to show the prompt.
+/// Asks for a tag name and adds that tag to the note. Holds the note's UUID (not a live `@Model`)
+/// so deleting the note while the alert dismisses can never fault a detached SwiftData backing store.
 private struct NewTagPrompt: ViewModifier {
-    @Binding var note: Note?
+    @Binding var noteID: UUID?
     @State private var text = ""
     @State private var errorMessage: String?
     @Environment(\.modelContext) private var context
@@ -129,14 +130,18 @@ private struct NewTagPrompt: ViewModifier {
             .background {
                 ZStack {
                     Color.clear
-                        .alert("New Tag", item: $note) { note in
+                        .alert("New Tag", item: $noteID) { id in
                             TextField("Tag name", text: $text)
                             Button("Add") {
-                                guard !note.isDeleted, note.modelContext != nil else { text = ""; return }
+                                let name = text
+                                text = ""
                                 do {
-                                    try Library(context: context).addTag(named: text, to: note)
+                                    let matches = try context.fetch(FetchDescriptor<Note>(predicate: #Predicate { $0.id == id }))
+                                    guard let note = matches.first, !note.isDeleted, note.modelContext != nil, note.deletedAt == nil else {
+                                        return
+                                    }
+                                    try Library(context: context).addTag(named: name, to: note)
                                     try context.save()
-                                    text = ""
                                 } catch {
                                     context.rollback()
                                     errorMessage = error.localizedDescription
@@ -192,8 +197,8 @@ private struct DeleteForeverConfirmation: ViewModifier {
 }
 
 extension View {
-    func newTagPrompt(for note: Binding<Note?>) -> some View {
-        modifier(NewTagPrompt(note: note))
+    func newTagPrompt(for noteID: Binding<UUID?>) -> some View {
+        modifier(NewTagPrompt(noteID: noteID))
     }
 
     func deleteForeverConfirmation(

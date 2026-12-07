@@ -84,6 +84,7 @@ import RemarksCore
         #if os(macOS)
         .commands {
             FileCommands()
+            SearchCommands()
             FormatCommands()
         }
         #endif
@@ -240,6 +241,19 @@ private struct FileCommands: Commands {
             Button("New Folder") { newFolder?.wrappedValue = true }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(newFolder == nil)
+        }
+    }
+}
+
+/// Opens and focuses the note-list search bar with `⌘F` anywhere in the active window.
+private struct SearchCommands: Commands {
+    @FocusedValue(\.searchNotes) private var searchNotes
+
+    var body: some Commands {
+        CommandGroup(before: .textEditing) {
+            Button("Search Notes") { searchNotes?.run() }
+                .keyboardShortcut("f")
+                .disabled(searchNotes == nil)
         }
     }
 }

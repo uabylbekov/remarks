@@ -32,7 +32,12 @@ A task is done only when all of these hold. Say which you verified and which you
 
 - Do only what was asked. No unrelated refactors, renames, or formatting sweeps.
 - Prefer Xcode MCP tools (`XcodeRead`, `XcodeGrep`, `XcodeUpdate`, `BuildProject`, `XcodeRefreshCodeIssuesInFile`) over shell commands for project files.
-- Build after non-trivial changes; use `XcodeRefreshCodeIssuesInFile` for fast checks.
+- Minimize unnecessary work and round-trips:
+  - Batch independent `XcodeRead`, `XcodeGrep`, and `XcodeGlob` calls in parallel instead of reading files one at a time.
+  - Locate symbols with `XcodeGrep` and read narrow line ranges with `XcodeRead` instead of reading whole files.
+  - Prefer targeted `XcodeUpdate` patches over full-file `XcodeWrite` rewrites.
+  - Iterate with `XcodeRefreshCodeIssuesInFile` and targeted `RunSomeTests`; run `BuildProject` once after non-trivial edits are complete (and `RunAllTests` only when changing shared `RemarksCore` logic or when requested).
+  - Limit codebase exploration and `DocumentationSearch` to files and APIs directly needed for the change.
 - Search Apple docs (`DocumentationSearch`) before using newer APIs (Liquid Glass, FoundationModels, App Intents, recent SwiftUI). Don't assume older patterns are still right.
 - Never assume. Check in the code, the specs, the docs, or by running it. If something can't be checked (device-only behavior, Apple's undocumented behavior), say so and don't state it as fact. Make whatever can be tested testable (move logic into `RemarksCore`) and run it, rather than listing it as unverified.
 - Commit or push only when asked.

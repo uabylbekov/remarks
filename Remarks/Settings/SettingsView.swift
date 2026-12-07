@@ -12,7 +12,7 @@ struct SettingsView: View {
             AppearanceResetSection(title: "Reset Appearance to Defaults")
         }
         .formStyle(.grouped)
-        .frame(minWidth: 420, idealWidth: 450, maxWidth: 520, minHeight: 560, idealHeight: 700)
+        .frame(minWidth: 420, idealWidth: 480, minHeight: 420, idealHeight: 620)
         #else
         Form {
             Section {

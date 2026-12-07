@@ -989,5 +989,81 @@ struct SidebarDragAndDropTests {
         #expect(untitledSize.width > 40 && untitledSize.width <= 185)
         #expect(untitledSize.height > 16 && untitledSize.height <= 36)
     }
+
+    @Test("Sidebar All Notes, Unfiled, and Recently Deleted queries update live across note moves, trash, restore, and delete")
+    func sidebarScopeCountsUpdateLiveOnModelChanges() async throws {
+        struct CountProbe: View {
+            @Query(SidebarView.allNotesDescriptor) private var allNotes: [Note]
+            @Query(SidebarView.unfiledNotesDescriptor) private var unfiledNotes: [Note]
+            @Query(SidebarView.deletedNotesDescriptor) private var deletedNotes: [Note]
+            let record: (Int, Int, Int) -> Void
+
+            var body: some View {
+                let allCount = allNotes.filter { !$0.isDeleted && $0.modelContext != nil }.count
+                let unfiledCount = unfiledNotes.filter { !$0.isDeleted && $0.modelContext != nil }.count
+                let deletedCount = deletedNotes.filter { !$0.isDeleted && $0.modelContext != nil }.count
+                let _ = record(allCount, unfiledCount, deletedCount)
+                Color.clear.frame(width: 10, height: 10)
+            }
+        }
+
+        let container = try NotesStore.makeContainer(inMemory: true)
+        let context = container.mainContext
+        let library = Library(context: context)
+        let folder = try library.createFolder(named: "Work")
+        let note = library.createNote(body: "Live count note")
+        try context.save()
+
+        var counts = (all: -1, unfiled: -1, deleted: -1)
+        var selection: NoteScope? = .all
+        let binding = Binding<NoteScope?>(get: { selection }, set: { selection = $0 })
+        let host = NSHostingView(rootView: VStack {
+            CountProbe { counts = ($0, $1, $2) }
+            NavigationSplitView {
+                SidebarView(selection: binding, asksNewFolder: .constant(false))
+            } detail: {
+                EmptyView()
+            }
+        }.modelContainer(container))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        host.frame = NSRect(x: 0, y: 0, width: 700, height: 600)
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(500))
+
+        #expect(counts == (1, 1, 0))
+
+        // Filing into Work clears Unfiled while keeping All Notes at 1.
+        note.move(to: folder)
+        try context.save()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(counts == (1, 0, 0))
+
+        // Trashing clears All Notes and sets Recently Deleted to 1.
+        library.trash(note)
+        try context.save()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(counts == (0, 0, 1))
+
+        // Restoring returns All Notes to 1 and clears Recently Deleted.
+        library.restore(note)
+        try context.save()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(counts == (1, 0, 0))
+
+        // Deleting forever clears All Notes back to 0.
+        library.deleteForever(note)
+        try context.save()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(counts == (0, 0, 0))
+    }
 }
 #endif

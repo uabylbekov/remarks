@@ -14,6 +14,7 @@ import AppKit
 
 #if os(macOS)
 @MainActor
+@Suite(.serialized)
 struct DesktopBehaviorTests {
     func find<V: NSView>(_ type: V.Type, in view: NSView) -> [V] {
         ((view as? V).map { [$0] } ?? []) + view.subviews.flatMap { find(type, in: $0) }
@@ -275,6 +276,162 @@ struct DesktopBehaviorTests {
         _ = personal
     }
 
+    @Test("New Folder stays out of the macOS top window toolbar (lives in sidebar bottom safe-area bar)")
+    func newFolderSitsInSidebarBottomBarOnMacOS() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let hostController = NSHostingController(rootView: ContentView().modelContainer(store).environment(SyncMonitor()))
+        let window = NSWindow(contentViewController: hostController)
+        window.styleMask.insert(.fullSizeContentView)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 1000, height: 650))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        try await settleUI(in: window)
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        try await settleUI(in: window)
+
+        // New Folder lives in the sidebar's bottom safe-area bar rather than the top window toolbar.
+        let toolbarItems = (window.toolbar?.items ?? []).flatMap { item -> [NSToolbarItem] in
+            if let group = item as? NSToolbarItemGroup { return [item] + group.subitems }
+            return [item]
+        }
+        #expect(!toolbarItems.contains { $0.label == "New Folder" || $0.toolTip == "New Folder" })
+        #expect(toolbarItems.contains { $0.label == "New Note" || $0.toolTip == "New Note" })
+    }
+
+    @Test("Enabling search on macOS keeps the window toolbar compact without widening the window or overflowing formatting buttons")
+    func enablingSearchOnMacOSDoesNotWidenToolbarOrOverflowControls() async throws {
+        func findSplitVC(in view: NSView) -> NSSplitViewController? {
+            if let vc = view.nextResponder as? NSSplitViewController { return vc }
+            for sub in view.subviews {
+                if let found = findSplitVC(in: sub) { return found }
+            }
+            return nil
+        }
+
+        func clickToolbarItem(_ item: NSToolbarItem, in window: NSWindow) throws {
+            let itemView = try #require(item.view)
+            itemView.window?.contentView?.superview?.layoutSubtreeIfNeeded()
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            let mid = NSPoint(x: itemView.bounds.midX, y: itemView.bounds.midY)
+            let pointInWindow = itemView.convert(mid, to: nil)
+            let down = try #require(NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: pointInWindow,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1
+            ))
+            let up = try #require(NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: pointInWindow,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 0
+            ))
+            window.sendEvent(down)
+            window.sendEvent(up)
+        }
+
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let context = store.mainContext
+        let library = Library(context: context)
+        let folder = try library.createFolder(named: "Very Long Folder Name For Testing")
+        let alpha = library.createNote(body: "# Alpha Note\nOne", in: folder)
+        _ = library.createNote(body: "# Beta Note\nTwo", in: folder)
+        try context.save()
+
+        let hostController = NSHostingController(rootView: ContentView().modelContainer(store).environment(SyncMonitor()))
+        let window = NSWindow(contentViewController: hostController)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 900, height: 650))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        try await settleUI(in: window)
+        let host = hostController.view
+        let outline = try #require(find(NSOutlineView.self, in: host).first { $0.effectiveStyle == .sourceList })
+        let notesTable = try #require(find(NSTableView.self, in: host).first { $0.effectiveStyle != .sourceList })
+        #expect(outline.numberOfRows >= 5)
+        outline.selectRowIndexes(IndexSet(integer: 4), byExtendingSelection: false)
+        try await settleUI(in: window)
+        #expect(notesTable.numberOfRows == 3)
+
+        let toolbar = try #require(window.toolbar)
+        let searchItem = try #require(toolbar.items.first { $0.label == "Search Notes" })
+        let searchItemView = try #require(searchItem.view)
+        #expect(searchItemView.frame.width <= 44)
+        #expect(toolbar.items.allSatisfy { !($0 is NSSearchToolbarItem) })
+
+        let initialFrame = window.frame
+        let initialMinWidth = window.minSize.width
+        let initialVisibleLabels = (toolbar.visibleItems ?? []).map(\.label)
+
+        try clickToolbarItem(searchItem, in: window)
+        try await waitForUIState {
+            find(NSTextField.self, in: host).contains { $0.isEditable && $0.placeholderString == "Search notes" }
+        }
+        try await settleUI(in: window)
+
+        #expect(window.frame.width == initialFrame.width)
+        #expect(window.minSize.width == initialMinWidth)
+        #expect((toolbar.visibleItems ?? []).map(\.label) == initialVisibleLabels)
+
+        let searchField = try #require(find(NSTextField.self, in: host).first { $0.isEditable && $0.placeholderString == "Search notes" })
+        let fieldFrame = searchField.convert(searchField.bounds, to: nil)
+        let tableFrame = notesTable.convert(notesTable.bounds, to: nil)
+        #expect(fieldFrame.minX >= tableFrame.minX - 2)
+        #expect(fieldFrame.maxX <= tableFrame.maxX + 2)
+
+        if let fieldEditor = window.firstResponder as? NSTextView {
+            fieldEditor.insertText("Alpha", replacementRange: fieldEditor.selectedRange())
+        } else {
+            searchField.stringValue = "Alpha"
+            searchField.sendAction(searchField.action, to: searchField.target)
+        }
+        try await waitForUIState { notesTable.numberOfRows == 1 }
+        notesTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        try await settleUI(in: window)
+        #expect(alpha.id != UUID())
+
+        // Close search and verify narrow 2-column window (collapsed sidebar) keeps toolbar items stable too.
+        try clickToolbarItem(searchItem, in: window)
+        try await waitForUIState {
+            !find(NSTextField.self, in: host).contains { $0.isEditable && $0.placeholderString == "Search notes" } &&
+            notesTable.numberOfRows == 3
+        }
+
+        let splitVC = try #require(findSplitVC(in: host))
+        splitVC.splitViewItems.first?.isCollapsed = true
+        window.setContentSize(NSSize(width: 720, height: 650))
+        try await settleUI(in: window)
+
+        let narrowInitialWidth = window.frame.width
+        let narrowInitialMinWidth = window.minSize.width
+        let narrowVisibleBefore = (toolbar.visibleItems ?? []).map(\.label)
+
+        try clickToolbarItem(searchItem, in: window)
+        try await waitForUIState {
+            find(NSTextField.self, in: host).contains { $0.isEditable && $0.placeholderString == "Search notes" }
+        }
+        try await settleUI(in: window)
+
+        #expect(window.frame.width == narrowInitialWidth)
+        #expect(window.minSize.width == narrowInitialMinWidth)
+        #expect((toolbar.visibleItems ?? []).map(\.label) == narrowVisibleBefore)
+    }
+
     @Test("Dragging a file URL or image onto macOS NoteEditor attaches it even when isRichText is false")
     func draggingFileAndImageIntoMacEditorAttachesEvenWhenPlainText() async throws {
         @MainActor
@@ -395,6 +552,114 @@ struct DesktopBehaviorTests {
         let expectedImageMarkdown = AttachmentStore.markdown(for: imageAttachment)
         #expect(textView.string.contains(expectedImageMarkdown))
         #expect(note.body.contains(expectedImageMarkdown))
+    }
+
+    @Test("Deleted or detached parent folders never fault in liveParent, isTopLevel, path, or idsToOpenInSidebar")
+    func deletedFolderParentDoesNotFaultInFolderHelpers() throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let context = store.mainContext
+        let library = Library(context: context)
+        let parent = try library.createFolder(named: "Parent")
+        let child = try library.createFolder(named: "Child", in: parent)
+        try context.save()
+
+        #expect(child.liveParent?.id == parent.id)
+        #expect(!child.isTopLevel)
+        #expect(child.idsToOpenInSidebar == [parent.id])
+        #expect(child.path == "Parent / Child")
+
+        // Trashing the parent keeps the child visible at top level with liveParent intact.
+        library.trash(parent)
+        #expect(child.liveParent?.id == parent.id)
+        #expect(child.isTopLevel)
+        #expect(child.path == "Parent / Child")
+
+        // Deleting the child marks only the child deleted while the parent stays safe.
+        context.delete(child)
+        #expect(child.liveParent == nil)
+        #expect(!child.isTopLevel)
+        #expect(child.idsToOpenInSidebar.isEmpty)
+        #expect(child.path == "")
+        #expect(parent.childNodes == nil)
+        #expect(!parent.hasActiveSubfolders)
+
+        // Cascade-deleting a parent leaves no faulting accesses on either model.
+        let parent2 = try library.createFolder(named: "Parent2")
+        let child2 = try library.createFolder(named: "Child2", in: parent2)
+        try context.save()
+        context.delete(parent2)
+        #expect(child2.liveParent == nil)
+        #expect(!child2.isTopLevel)
+        #expect(child2.idsToOpenInSidebar.isEmpty)
+        #expect(child2.path == "")
+    }
+
+    @Test("NoteSearchState manages presentation and focus requests without mutating search text on present")
+    func noteSearchStateControlsPresentationAndFocus() async throws {
+        let state = NoteSearchState()
+        #expect(!state.isPresented)
+        #expect(state.focusRequestID == 0)
+        #expect(state.text.isEmpty)
+
+        state.present()
+        #expect(state.isPresented)
+        #expect(state.focusRequestID == 1)
+
+        state.text = "swift"
+        state.present()
+        #expect(state.isPresented)
+        #expect(state.focusRequestID == 2)
+        #expect(state.text == "swift")
+
+        state.dismiss()
+        #expect(!state.isPresented)
+        #expect(state.text.isEmpty)
+
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let library = Library(context: store.mainContext)
+        _ = library.createNote(body: "# Searchable Note")
+        try store.mainContext.save()
+
+        var selectedID: UUID?
+        let hostController = NSHostingController(
+            rootView: NavigationStack {
+                NoteListView(
+                    scope: .all,
+                    selectedNoteID: Binding(get: { selectedID }, set: { selectedID = $0 }),
+                    search: state
+                )
+            }
+            .modelContainer(store)
+        )
+        let window = NSWindow(contentViewController: hostController)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 340, height: 500))
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        let host = hostController.view
+
+        try await settleUI(in: window)
+        state.present()
+        try await waitForUIState {
+            guard let field = find(NSTextField.self, in: host).first(where: {
+                $0.isEditable && $0.placeholderString == "Search notes"
+            }) else { return false }
+            return window.firstResponder === field || (window.firstResponder as? NSTextView)?.delegate === field
+        }
+
+        let field = try #require(find(NSTextField.self, in: host).first { $0.isEditable && $0.placeholderString == "Search notes" })
+        #expect(window.firstResponder === field || (window.firstResponder as? NSTextView)?.delegate === field)
+
+        // Calling present() again when focus moved away refocuses the search field without clearing text.
+        state.text = "Searchable"
+        window.makeFirstResponder(nil)
+        try await settleUI(in: window)
+        state.present()
+        try await waitForUIState {
+            window.firstResponder === field || (window.firstResponder as? NSTextView)?.delegate === field
+        }
+        #expect(state.text == "Searchable")
     }
 }
 #endif

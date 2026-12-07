@@ -40,7 +40,7 @@ final class AppearanceModel {
             }
         })
         #if canImport(UIKit)
-        // The editor's text size and contrast follow accessibility settings (see `EditorTheme`), so an open editor must style again when they change.
+        // The editor's text size, weight, and contrast follow accessibility settings (see `EditorTheme`), so an open editor must style again when they change.
         observerTasks.append(Task { [weak self] in
             for await _ in NotificationCenter.default.notifications(named: UIContentSizeCategory.didChangeNotification) {
                 self?.revision += 1
@@ -48,6 +48,11 @@ final class AppearanceModel {
         })
         observerTasks.append(Task { [weak self] in
             for await _ in NotificationCenter.default.notifications(named: UIAccessibility.darkerSystemColorsStatusDidChangeNotification) {
+                self?.revision += 1
+            }
+        })
+        observerTasks.append(Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: UIAccessibility.boldTextStatusDidChangeNotification) {
                 self?.revision += 1
             }
         })

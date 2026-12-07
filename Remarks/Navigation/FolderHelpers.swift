@@ -14,6 +14,13 @@ extension Folder {
     /// Navigation and reordering share the List's selection identifier type.
     var sidebarScope: NoteScope { .folder(id) }
 
+    /// The folder's parent when neither this folder nor the parent has been deleted or detached.
+    var liveParent: Folder? {
+        guard !isDeleted, modelContext != nil,
+              let parent, !parent.isDeleted, parent.modelContext != nil else { return nil }
+        return parent
+    }
+
     /// A non-empty display label for UI chrome and paths.
     var displayName: String {
         guard !isDeleted, modelContext != nil else { return String(localized: "Untitled") }
@@ -24,7 +31,7 @@ extension Folder {
     /// leave a folder inside a trashed one, and it must not vanish from the sidebar until maintenance moves it.
     var isTopLevel: Bool {
         guard !isDeleted, modelContext != nil else { return false }
-        guard let parent, !parent.isDeleted, parent.modelContext != nil else { return true }
+        guard let parent = liveParent else { return true }
         return parent.deletedAt != nil
     }
 
@@ -63,10 +70,10 @@ extension Folder {
         guard !isDeleted, modelContext != nil else { return [] }
         var ids: [UUID] = hasActiveSubfolders ? [id] : []
         var visited: Set<UUID> = [id]
-        var ancestor = parent
-        while let folder = ancestor, !folder.isDeleted, folder.modelContext != nil, visited.insert(folder.id).inserted {
+        var ancestor = liveParent
+        while let folder = ancestor, visited.insert(folder.id).inserted {
             ids.append(folder.id)
-            ancestor = folder.parent
+            ancestor = folder.liveParent
         }
         return ids
     }
@@ -79,7 +86,7 @@ extension Folder {
         var current: Folder? = self
         while let folder = current, !folder.isDeleted, folder.modelContext != nil, visited.insert(folder.id).inserted {
             names.insert(folder.displayName, at: 0)
-            current = folder.parent
+            current = folder.liveParent
         }
         return names.joined(separator: " / ")
     }

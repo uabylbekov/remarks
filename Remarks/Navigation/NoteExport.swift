@@ -23,15 +23,15 @@ enum NoteExportFormat: CaseIterable, Identifiable {
     }
 }
 
-/// A note, and the format it is to be exported in. Equal only to itself, so asking to export the same note twice still
-/// changes the binding, and comparing never has to read the note.
+/// A note ID and the format it is to be exported in. Equal only to itself, so asking to export the same note twice still
+/// changes the binding, and never retains a live `@Model` reference across async view updates.
 struct NoteExportRequest: Equatable {
-    let note: Note
+    let noteID: UUID
     let format: NoteExportFormat
     private let token = UUID()
 
-    init(note: Note, format: NoteExportFormat) {
-        self.note = note
+    init(noteID: UUID, format: NoteExportFormat) {
+        self.noteID = noteID
         self.format = format
     }
 
@@ -75,6 +75,7 @@ private struct NoteExportDocument: FileDocument {
 /// later and off to the side, so they must not depend on the note, which can change or be deleted meanwhile.
 private struct NoteExportModifier: ViewModifier {
     @Binding var request: NoteExportRequest?
+    @Environment(\.modelContext) private var context
     @State private var document: NoteExportDocument?
     @State private var isPresented = false
     @State private var errorMessage: String?
@@ -139,8 +140,9 @@ private struct NoteExportModifier: ViewModifier {
     }
 
     private func begin(_ request: NoteExportRequest) {
-        let note = request.note
-        guard !note.isDeleted, note.modelContext != nil else {
+        let id = request.noteID
+        let matches = (try? context.fetch(FetchDescriptor<Note>(predicate: #Predicate { $0.id == id }))) ?? []
+        guard let note = matches.first, !note.isDeleted, note.modelContext != nil else {
             self.request = nil
             return
         }

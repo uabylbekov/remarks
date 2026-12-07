@@ -87,9 +87,10 @@ struct NoteRow: View {
                         } icon: {
                             Image(systemName: "folder")
                         }
-                        // `List` injects a reserved icon column width with no public way to reset it to `nil`,
-                        // so a custom `LabelStyle` keeps the icon flush against the folder name while preserving `Label` semantics.
-                        .labelStyle(CompactLabelStyle())
+                        // `List`'s automatic label style injects a reserved icon column width; `.titleAndIcon`
+                        // keeps the icon flush against the folder name while preserving native `Label` styling.
+                        .labelStyle(.titleAndIcon)
+                        .labelIconToTitleSpacing(4)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(wrapsText ? 2 : 1)
@@ -182,15 +183,6 @@ struct NoteRow: View {
         case .yesterday: String(localized: "Yesterday")
         case .weekday: date.formatted(.dateTime.weekday(.wide))
         case .date: date.formatted(date: .numeric, time: .omitted)
-        }
-    }
-}
-
-private struct CompactLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
-            configuration.icon
-            configuration.title
         }
     }
 }
