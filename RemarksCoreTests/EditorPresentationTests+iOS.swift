@@ -67,26 +67,46 @@ extension EditorPresentationTests {
             context.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
             let snapshot = BitmapSnapshot(width: cgImage.width, height: cgImage.height, pixels: pixels)
 
+            func matchesColor(_ pixel: (UInt8, UInt8, UInt8), _ target: (UInt8, UInt8, UInt8)) -> Bool {
+                max(abs(Int(pixel.0) - Int(target.0)),
+                    max(abs(Int(pixel.1) - Int(target.1)),
+                        abs(Int(pixel.2) - Int(target.2)))) <= 4
+            }
+
+            let editorBackground = host.traitCollection.resolvedRGB(EditorTheme.editorBackground)
             let cardColor = resolvedRGB(EditorTheme.codeBackground, dark: dark)
-            let cardX = snapshot.width - 50
-            // The first unbroken run of card-colored rows is the Standard code card (in Dark Mode the cells of the sections
-            // below have the same color, so only the first run counts; in Light Mode it starts at the top, as the card
-            // matches the Form backdrop there, and still ends where the card ends).
-            let matching = (0..<snapshot.height).filter { y in
-                let p = snapshot.pixel(x: cardX, y: y)
-                return max(abs(Int(p.0) - Int(cardColor.0)),
-                           max(abs(Int(p.1) - Int(cardColor.1)),
-                               abs(Int(p.2) - Int(cardColor.2)))) <= 4
+            let probeX = snapshot.width - 50
+
+            // Find the code card inside the Preview row: it sits directly below `editorBackground` (`y - 6`),
+            // its right edge is inset from the window edge (unlike the full-width grouped Form backdrop in Light Mode),
+            // and scanning 6 pt inside its right horizontal inset (`codeInset = 12`) runs for the full card height (>= 60 pt).
+            var foundCard: (top: Int, lastRow: Int)?
+            for y in 10..<(snapshot.height - 60) {
+                guard matchesColor(snapshot.pixel(x: probeX, y: y), cardColor),
+                      matchesColor(snapshot.pixel(x: probeX, y: y - 6), editorBackground) else { continue }
+                var rightEdge = probeX
+                while rightEdge + 1 < snapshot.width,
+                      matchesColor(snapshot.pixel(x: rightEdge + 1, y: y + 6), cardColor) {
+                    rightEdge += 1
+                }
+                guard rightEdge < snapshot.width - 16 else { continue }
+
+                let gutterX = rightEdge - 6
+                var bottom = y
+                while bottom + 1 < snapshot.height,
+                      matchesColor(snapshot.pixel(x: gutterX, y: bottom + 1), cardColor) {
+                    bottom += 1
+                }
+                if bottom - y >= 60 {
+                    foundCard = (y, bottom)
+                    break
+                }
             }
-            var lastCardRow = try #require(matching.first, "dark=\(dark) Preview card row not found")
-            for y in matching.dropFirst() {
-                guard y == lastCardRow + 1 else { break }
-                lastCardRow = y
-            }
+            let card = try #require(foundCard, "dark=\(dark) Preview code card not found")
+            let lastCardRow = card.lastRow
 
             // Below the code card, inside the row's own padding, the row shows the editor's background as it resolves in
             // the sheet (white in Light Mode; the sheet's own level in Dark Mode), not the grouped cell color.
-            let editorBackground = host.traitCollection.resolvedRGB(EditorTheme.editorBackground)
             let rowBottomPadding = snapshot.pixel(x: snapshot.width / 2, y: lastCardRow + 6)
             expectPixel(rowBottomPadding, matches: editorBackground, "dark=\(dark) Preview row shows the editor background")
 
@@ -733,8 +753,8 @@ extension EditorPresentationTests {
         #expect(controller.textView.adjustedContentInset.bottom >= 34)
     }
 
-    @Test("The notes search field appears below the navigation title")
-    func notesSearchAppearsBelowNavigationTitle() throws {
+    @Test("The notes search field integrates into the bottom toolbar on iPhone")
+    func notesSearchIntegratesIntoBottomToolbarOnCompactWidth() async throws {
         let store = try NotesStore.makeContainer(inMemory: true)
         let host = UIHostingController(rootView: NavigationSplitView(preferredCompactColumn: .constant(.content)) {
             SidebarView(selection: .constant(.all), asksNewFolder: .constant(false))
@@ -745,23 +765,685 @@ extension EditorPresentationTests {
         } detail: {
             Color.clear
         }.modelContainer(store).environment(SyncMonitor()))
+        try await waitForUIState {
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.contains { $0.activationState == .foregroundActive }
+        }
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
         let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer {
             window.isHidden = true
             window.rootViewController = nil
         }
-        window.layoutIfNeeded()
-        host.view.layoutIfNeeded()
+        try await settleUI(in: window)
 
         func controllers(in controller: UIViewController) -> [UIViewController] {
             [controller] + controller.children.flatMap { controllers(in: $0) }
         }
+        func findViews<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
+            var found: [T] = []
+            if let match = view as? T { found.append(match) }
+            for subview in view.subviews { found.append(contentsOf: findViews(type, in: subview)) }
+            return found
+        }
         let owner = try #require(controllers(in: host).first { $0.navigationItem.searchController != nil })
-        #expect(owner.navigationItem.searchBarPlacement == .stacked)
-        #expect(!owner.navigationItem.hidesSearchBarWhenScrolling)
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        let searchField = try #require(findViews(UISearchTextField.self, in: window).first)
+        let searchFieldFrame = searchField.convert(searchField.bounds, to: window)
+        if isPhone {
+            #expect(owner.navigationItem.searchBarPlacementAllowsToolbarIntegration)
+            #expect(owner.navigationItem.searchBarPlacement == .integrated || owner.navigationItem.searchBarPlacement == .integratedButton)
+            #expect(searchFieldFrame.minY > window.bounds.midY)
+        } else {
+            #expect(window.bounds.contains(searchFieldFrame))
+        }
+        let toolbarItems = owner.toolbarItems ?? []
+        let trailingAction = try #require(toolbarItems.last { $0.action != nil })
+        #expect(trailingAction !== owner.navigationItem.searchBarPlacementBarButtonItem)
+
+        // Sidebar on compact width keeps original buttons (Settings top-leading, Edit top-trailing,
+        // New Folder + New Note in bottomBar) and has no search bar.
+        let sidebarHost = UIHostingController(rootView: NavigationStack {
+            SidebarView(selection: .constant(.all), asksNewFolder: .constant(false), showsNewNote: true)
+        }.modelContainer(store).environment(SyncMonitor()))
+        let sidebarWindow = UIWindow(windowScene: scene)
+        sidebarWindow.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        sidebarWindow.rootViewController = sidebarHost
+        sidebarWindow.makeKeyAndVisible()
+        defer {
+            sidebarWindow.isHidden = true
+            sidebarWindow.rootViewController = nil
+        }
+        try await settleUI(in: sidebarWindow)
+        let sidebarOwner = try #require(controllers(in: sidebarHost).first { $0.navigationItem.title == "Notes" })
+        #expect(sidebarOwner.navigationItem.searchController == nil)
+        let sidebarLeading = sidebarOwner.navigationItem.leadingItemGroups.flatMap(\.barButtonItems)
+            + (sidebarOwner.navigationItem.leftBarButtonItems ?? [])
+        let sidebarLeadingLabels = sidebarLeading.compactMap { $0.title ?? $0.accessibilityLabel }
+        #expect(sidebarLeadingLabels.contains("Settings"), "leading items: \(sidebarLeadingLabels)")
+        let sidebarTrailing = sidebarOwner.navigationItem.trailingItemGroups.flatMap(\.barButtonItems)
+            + (sidebarOwner.navigationItem.rightBarButtonItems ?? [])
+        let sidebarTrailingLabels = sidebarTrailing.compactMap { $0.title ?? $0.accessibilityLabel }
+        #expect(sidebarTrailingLabels.contains("Edit"), "trailing items: \(sidebarTrailingLabels)")
+        #expect(!sidebarTrailingLabels.contains("New Folder"))
+        let sidebarBottomActions = (sidebarOwner.toolbarItems ?? []).compactMap { $0.title ?? $0.accessibilityLabel }
+        #expect(sidebarBottomActions.contains("New Folder"), "bottom items: \(sidebarBottomActions)")
+        #expect(sidebarBottomActions.contains("New Note"), "bottom items: \(sidebarBottomActions)")
+        #expect(findViews(UISearchTextField.self, in: sidebarWindow).filter { !$0.isHidden && $0.bounds.width > 0 }.isEmpty)
+    }
+
+    @Test("Regular width keeps original sidebar/list button positions and top note-list search")
+    func regularWidthKeepsOriginalButtonsAndNoteListSearch() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let library = Library(context: store.mainContext)
+        _ = try library.createFolder(named: "Work")
+        _ = library.createNote(body: "# Hello\nWorld")
+        try store.mainContext.save()
+
+        try await waitForUIState {
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.contains { $0.activationState == .foregroundActive }
+        }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+
+        func controllers(in vc: UIViewController) -> [UIViewController] {
+            [vc] + vc.children.flatMap { controllers(in: $0) }
+        }
+        func findViews<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
+            var found: [T] = []
+            if let match = view as? T { found.append(match) }
+            for subview in view.subviews { found.append(contentsOf: findViews(type, in: subview)) }
+            return found
+        }
+
+        // Test ContentView directly so windowHorizontalSizeClass propagates into split-view columns,
+        // and verify both default and accessibilityExtraLarge + dark appearances stay unclipped and non-overlapping.
+        for (size, dark, sizeCategory) in [
+            (CGSize(width: 1366, height: 1024), false, ContentSizeCategory.large),
+            (CGSize(width: 1366, height: 1024), true, ContentSizeCategory.accessibilityExtraLarge),
+            (CGSize(width: 820, height: 1180), true, ContentSizeCategory.large),
+        ] {
+            let host = UIHostingController(
+                rootView: ContentView()
+                    .modelContainer(store)
+                    .environment(SyncMonitor())
+                    .environment(\.sizeCategory, sizeCategory)
+            )
+            host.overrideUserInterfaceStyle = dark ? .dark : .light
+            host.traitOverrides.horizontalSizeClass = .regular
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: size)
+            window.overrideUserInterfaceStyle = dark ? .dark : .light
+            window.traitOverrides.horizontalSizeClass = .regular
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            try await settleUI(in: window)
+            if let splitVC = controllers(in: host).compactMap({ $0 as? UISplitViewController }).first {
+                splitVC.preferredDisplayMode = .twoBesideSecondary
+                splitVC.show(.primary)
+                splitVC.show(.supplementary)
+            }
+            try await settleUI(in: window)
+            try await waitForUIState {
+                controllers(in: host).contains { $0.navigationItem.title == "All Notes" && $0.navigationItem.searchController != nil }
+                    && !findViews(UISearchTextField.self, in: window).filter { !$0.isHidden && $0.bounds.width > 0 }.isEmpty
+            }
+
+            let sidebarOwner = try #require(controllers(in: host).first { $0.navigationItem.title == "Notes" })
+            #expect(sidebarOwner.navigationItem.searchController == nil)
+            let sidebarLeading = sidebarOwner.navigationItem.leadingItemGroups.flatMap(\.barButtonItems)
+                + (sidebarOwner.navigationItem.leftBarButtonItems ?? [])
+            let sidebarLeadingLabels = sidebarLeading.compactMap { $0.title ?? $0.accessibilityLabel }
+            #expect(sidebarLeadingLabels.contains("Settings"), "Sidebar leading: \(sidebarLeadingLabels)")
+            let sidebarTrailing = sidebarOwner.navigationItem.trailingItemGroups.flatMap(\.barButtonItems)
+                + (sidebarOwner.navigationItem.rightBarButtonItems ?? [])
+            let sidebarTrailingLabels = sidebarTrailing.compactMap { $0.title ?? $0.accessibilityLabel }
+            #expect(sidebarTrailingLabels.contains("Edit"), "Sidebar trailing: \(sidebarTrailingLabels)")
+            let sidebarBottomLabels = (sidebarOwner.toolbarItems ?? []).compactMap { $0.title ?? $0.accessibilityLabel }
+            #expect(sidebarBottomLabels.contains("New Folder"), "Sidebar bottom: \(sidebarBottomLabels)")
+            #expect(!sidebarBottomLabels.contains("New Note"), "Sidebar should not duplicate New Note at regular width: \(sidebarBottomLabels)")
+
+            // Note list column keeps visible Search at top and New Note in the bottom bar.
+            let noteListOwner = try #require(controllers(in: host).first { $0.navigationItem.searchController != nil })
+            let noteListTrailing = noteListOwner.navigationItem.trailingItemGroups.flatMap(\.barButtonItems)
+                + (noteListOwner.navigationItem.rightBarButtonItems ?? [])
+            let noteListTrailingLabels = noteListTrailing.compactMap { $0.title ?? $0.accessibilityLabel }
+            #expect(!noteListTrailingLabels.contains("New Note"), "Note list top trailing should not contain New Note: \(noteListTrailingLabels)")
+            let noteListBottomLabels = (noteListOwner.toolbarItems ?? []).compactMap { $0.title ?? $0.accessibilityLabel }
+            #expect(noteListBottomLabels.contains("New Note"), "Note list bottom bar should contain New Note: \(noteListBottomLabels)")
+
+            let searchField = try #require(findViews(UISearchTextField.self, in: window).first)
+            let searchFrame = searchField.convert(searchField.bounds, to: window)
+            #expect(searchFrame.minY < 200)
+
+            let navBars = findViews(UINavigationBar.self, in: window).filter { !$0.isHidden && $0.bounds.width > 0 }
+            for bar in navBars {
+                let barFrame = bar.convert(bar.bounds, to: window)
+                let allControls = findViews(UIControl.self, in: bar).filter { !$0.isHidden && $0.bounds.width > 0 }
+                let controls = allControls.filter { ctrl in
+                    !allControls.contains { other in other !== ctrl && ctrl.isDescendant(of: other) }
+                }
+                let frames = controls.map { $0.convert($0.bounds, to: window) }
+                for frame in frames {
+                    #expect(barFrame.insetBy(dx: -1, dy: -1).contains(frame), "Control \(frame) extends outside navBar \(barFrame)")
+                }
+                for i in frames.indices {
+                    for j in (i + 1)..<frames.count {
+                        #expect(!frames[i].intersects(frames[j]), "Nav bar controls overlap: \(frames[i]) vs \(frames[j])")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("iPad note list title never overlaps the sidebar toggle button before or while searching")
+    func iPadNoteListTitleDoesNotOverlapSidebarToggle() async throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return }
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let library = Library(context: store.mainContext)
+        _ = library.createNote(body: "# Hello\nWorld")
+        try store.mainContext.save()
+
+        try await waitForUIState {
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.contains { $0.activationState == .foregroundActive }
+        }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+
+        func controllers(in vc: UIViewController) -> [UIViewController] {
+            [vc] + vc.children.flatMap { controllers(in: $0) }
+        }
+        func findViews<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
+            var found: [T] = []
+            if let match = view as? T { found.append(match) }
+            for subview in view.subviews { found.append(contentsOf: findViews(type, in: subview)) }
+            return found
+        }
+
+        for size in [CGSize(width: 820, height: 1180), CGSize(width: 1180, height: 820)] {
+            let host = UIHostingController(
+                rootView: ContentView()
+                    .modelContainer(store)
+                    .environment(SyncMonitor())
+            )
+            host.traitOverrides.horizontalSizeClass = .regular
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: size)
+            window.traitOverrides.horizontalSizeClass = .regular
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+
+            try await settleUI(in: window)
+            let splitVC = try #require(controllers(in: host).compactMap { $0 as? UISplitViewController }.first)
+            splitVC.preferredDisplayMode = .oneBesideSecondary
+            splitVC.hide(.primary)
+            splitVC.show(.supplementary)
+            try await settleUI(in: window)
+
+            func assertNoTitleOverlap(_ phase: String) throws {
+                let controls = findViews(UIControl.self, in: window).filter {
+                    !$0.isHidden && $0.alpha > 0.01 && $0.bounds.width > 0 && !($0 is UISearchTextField)
+                }
+                let topButtons = controls.filter { ctrl in
+                    ctrl.accessibilityLabel == "Show Sidebar"
+                }
+                #expect(!topButtons.isEmpty, "\(phase) (\(size)): expected Show Sidebar toggle button")
+                let largeTitles = findViews(UILabel.self, in: window).filter {
+                    !$0.isHidden && $0.alpha > 0.01 && $0.text == "All Notes" && $0.font.pointSize >= 24 && $0.bounds.width > 0
+                }
+                for label in largeTitles {
+                    let labelFrame = label.convert(label.bounds, to: window)
+                    for button in topButtons {
+                        let buttonFrame = button.convert(button.bounds, to: window)
+                        #expect(!buttonFrame.intersects(labelFrame), "\(phase) (\(size)): \(button.accessibilityLabel ?? "button") \(buttonFrame) overlaps title \(labelFrame)")
+                    }
+                }
+            }
+
+            try assertNoTitleOverlap("unfocused")
+            let searchField = try #require(findViews(UISearchTextField.self, in: window).first { !$0.isHidden && $0.bounds.width > 0 })
+            searchField.becomeFirstResponder()
+            try await settleUI(in: window)
+            try assertNoTitleOverlap("focused")
+            searchField.resignFirstResponder()
+            try await settleUI(in: window)
+        }
+    }
+
+    @Test("Notes list and pushed subfolders share one search query on iPhone, while sidebar has no search bar")
+    func notesListAndSubfoldersShareSearchQueryOnCompactWidth() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let library = Library(context: store.mainContext)
+        let work = try library.createFolder(named: "Work")
+        let projects = try library.createFolder(named: "Projects", in: work)
+        _ = library.createNote(body: "# Work Plan\nTop level note", in: work)
+        _ = library.createNote(body: "# Project Alpha\nSubfolder note", in: projects)
+        try store.mainContext.save()
+
+        let host = UIHostingController(rootView: ContentView().modelContainer(store).environment(SyncMonitor()))
+        try await waitForUIState {
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.contains { $0.activationState == .foregroundActive }
+        }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        func findViews<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
+            var found: [T] = []
+            if let match = view as? T { found.append(match) }
+            for subview in view.subviews {
+                found.append(contentsOf: findViews(type, in: subview))
+            }
+            return found
+        }
+        func findNavControllers(in vc: UIViewController) -> [UINavigationController] {
+            var found: [UINavigationController] = []
+            if let nav = vc as? UINavigationController { found.append(nav) }
+            for child in vc.children {
+                found.append(contentsOf: findNavControllers(in: child))
+            }
+            return found
+        }
+
+        try await waitForUIState {
+            window.layoutIfNeeded()
+            return findViews(UICollectionView.self, in: host.view).contains {
+                $0.numberOfSections > 0 && $0.numberOfItems(inSection: 0) > 0
+            }
+        }
+
+        // Sidebar itself has no search bar; search lives only in the note list and pushed subfolders.
+        let navBeforePush = try #require(findNavControllers(in: host).first)
+        let sidebarVC = try #require(navBeforePush.viewControllers.first)
+        #expect(sidebarVC.navigationItem.searchController == nil)
+        #expect(findViews(UISearchTextField.self, in: window).filter { !$0.isHidden && $0.bounds.width > 0 }.isEmpty)
+
+        // Open "Work" from sidebar (Section 1 is Folders; select the first selectable folder item).
+        let sidebarCollection = try #require(findViews(UICollectionView.self, in: sidebarVC.view).first)
+        var openedWork = false
+        for item in 0..<sidebarCollection.numberOfItems(inSection: 1) {
+            let path = IndexPath(item: item, section: 1)
+            if sidebarCollection.delegate?.collectionView?(sidebarCollection, shouldSelectItemAt: path) ?? true {
+                sidebarCollection.selectItem(at: path, animated: false, scrollPosition: [])
+                sidebarCollection.delegate?.collectionView?(sidebarCollection, didSelectItemAt: path)
+                openedWork = true
+                break
+            }
+        }
+        #expect(openedWork, "Expected a selectable Work folder row in sidebar section 1 (items: \(sidebarCollection.numberOfItems(inSection: 1)))")
+        try await waitForUIState {
+            findNavControllers(in: host).contains { $0.viewControllers.count >= 2 }
+        }
+        try await settleUI(in: window)
+
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        let nav = try #require(findNavControllers(in: host).first { $0.viewControllers.count >= 2 })
+        let workVC = nav.viewControllers[1]
+        let workSearch = try #require(workVC.navigationItem.searchController)
+        if isPhone {
+            #expect(workVC.navigationItem.searchBarPlacement == .integrated || workVC.navigationItem.searchBarPlacement == .integratedButton)
+        }
+
+        // Type into Work's search field; popping back to Sidebar returns to a searchless sidebar.
+        let workSearchField = try #require(findViews(UISearchTextField.self, in: window).first)
+        workSearchField.text = "Alpha"
+        workSearchField.sendActions(for: .editingChanged)
+        workSearch.searchBar.text = "Alpha"
+        workSearch.searchBar.delegate?.searchBar?(workSearch.searchBar, textDidChange: "Alpha")
+        try await settleUI(in: window)
+        #expect(workSearch.searchBar.text == "Alpha")
+
+        nav.popViewController(animated: true)
+        try await settleUI(in: window)
+        #expect(sidebarVC.navigationItem.searchController == nil)
+        #expect(findViews(UISearchTextField.self, in: window).filter { !$0.isHidden && $0.bounds.width > 0 }.isEmpty)
+
+        // Root folder list and pushed subfolder also share one NoteSearchState.
+        let sharedSearch = NoteSearchState(delay: .milliseconds(10))
+        final class PathBox {
+            var path: [FolderLink] = []
+        }
+        let pathBox = PathBox()
+        let subfolderHost = UIHostingController(rootView: NavigationStack(path: Binding(
+            get: { pathBox.path },
+            set: { pathBox.path = $0 }
+        )) {
+            NoteListView(
+                scope: .folder(work.id),
+                selectedNoteID: .constant(nil),
+                listsSubfolders: true,
+                folderPath: Binding(get: { pathBox.path }, set: { pathBox.path = $0 }),
+                search: sharedSearch
+            )
+            .navigationDestination(for: FolderLink.self) { link in
+                NoteListView(
+                    scope: .folder(link.id),
+                    selectedNoteID: .constant(nil),
+                    listsSubfolders: true,
+                    folderPath: Binding(get: { pathBox.path }, set: { pathBox.path = $0 }),
+                    search: sharedSearch
+                )
+            }
+        }.modelContainer(store).environment(SyncMonitor()))
+        let subfolderWindow = UIWindow(windowScene: scene)
+        subfolderWindow.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        subfolderWindow.rootViewController = subfolderHost
+        subfolderWindow.makeKeyAndVisible()
+        defer {
+            subfolderWindow.isHidden = true
+            subfolderWindow.rootViewController = nil
+        }
+        try await settleUI(in: subfolderWindow)
+
+        let stackNav = try #require(findNavControllers(in: subfolderHost).first)
+        let rootListVC = try #require(stackNav.viewControllers.first)
+        let rootListField = try #require(findViews(UISearchTextField.self, in: subfolderWindow).first)
+        let rootListFrame = rootListField.convert(rootListField.bounds, to: subfolderWindow)
+        if isPhone {
+            #expect(rootListFrame.minY > subfolderWindow.bounds.midY)
+        } else {
+            #expect(subfolderWindow.bounds.contains(rootListFrame))
+        }
+
+        pathBox.path = [FolderLink(id: projects.id)]
+        subfolderHost.rootView = NavigationStack(path: Binding(
+            get: { pathBox.path },
+            set: { pathBox.path = $0 }
+        )) {
+            NoteListView(
+                scope: .folder(work.id),
+                selectedNoteID: .constant(nil),
+                listsSubfolders: true,
+                folderPath: Binding(get: { pathBox.path }, set: { pathBox.path = $0 }),
+                search: sharedSearch
+            )
+            .navigationDestination(for: FolderLink.self) { link in
+                NoteListView(
+                    scope: .folder(link.id),
+                    selectedNoteID: .constant(nil),
+                    listsSubfolders: true,
+                    folderPath: Binding(get: { pathBox.path }, set: { pathBox.path = $0 }),
+                    search: sharedSearch
+                )
+            }
+        }.modelContainer(store).environment(SyncMonitor())
+        try await waitForUIState { stackNav.viewControllers.count == 2 }
+        try await settleUI(in: subfolderWindow)
+
+        let projectsVC = stackNav.viewControllers[1]
+        let projectsSearch = try #require(projectsVC.navigationItem.searchController)
+        let projectsField = try #require(findViews(UISearchTextField.self, in: subfolderWindow).first)
+        let projectsFrame = projectsField.convert(projectsField.bounds, to: subfolderWindow)
+        if isPhone {
+            #expect(projectsVC.navigationItem.searchBarPlacement == .integrated || projectsVC.navigationItem.searchBarPlacement == .integratedButton)
+            #expect(projectsFrame.minY > subfolderWindow.bounds.midY)
+        } else {
+            #expect(subfolderWindow.bounds.contains(projectsFrame))
+        }
+
+        sharedSearch.setText("Alpha")
+        try await waitForUIState { projectsSearch.searchBar.text == "Alpha" }
+        stackNav.popViewController(animated: true)
+        try await settleUI(in: subfolderWindow)
+        #expect(rootListVC.navigationItem.searchController?.searchBar.text == "Alpha")
+    }
+
+    @Test("Bottom-toolbar search activates cleanly with scopes, in Trash, in Dark Mode and Dynamic Type, and on iPad")
+    func bottomToolbarSearchTransitionAndAppearanceGlitchChecks() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let library = Library(context: store.mainContext)
+        let work = try library.createFolder(named: "Work")
+        _ = library.createNote(body: "# Work Plan\nTop level note", in: work)
+        _ = library.createNote(body: "# Project Alpha\nAlpha details", in: work)
+        let trashed = library.createNote(body: "# Old Note\nArchived text")
+        library.delete(trashed)
+        try store.mainContext.save()
+
+        try await waitForUIState {
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.contains { $0.activationState == .foregroundActive }
+        }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+
+        func findViews<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
+            var found: [T] = []
+            if let match = view as? T { found.append(match) }
+            for subview in view.subviews { found.append(contentsOf: findViews(type, in: subview)) }
+            return found
+        }
+        func findNavControllers(in vc: UIViewController) -> [UINavigationController] {
+            var found: [UINavigationController] = []
+            if let nav = vc as? UINavigationController { found.append(nav) }
+            for child in vc.children { found.append(contentsOf: findNavControllers(in: child)) }
+            return found
+        }
+        func controllers(in controller: UIViewController) -> [UIViewController] {
+            [controller] + controller.children.flatMap { controllers(in: $0) }
+        }
+
+        // 1. Folder scope with .searchScopes active + focused: no clipping or overlap with navigation bar or scopes.
+        do {
+            let search = NoteSearchState(delay: .milliseconds(10))
+            let host = UIHostingController(rootView: NavigationStack {
+                NoteListView(scope: .folder(work.id), selectedNoteID: .constant(nil), search: search)
+            }.modelContainer(store).environment(SyncMonitor()))
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            try await settleUI(in: window)
+
+            let owner = try #require(controllers(in: host).first { $0.navigationItem.searchController != nil })
+            let searchController = try #require(owner.navigationItem.searchController)
+            let searchField = try #require(findViews(UISearchTextField.self, in: window).first)
+            _ = searchField.becomeFirstResponder()
+            searchController.isActive = true
+            search.setText("Alpha")
+            searchField.text = "Alpha"
+            searchField.sendActions(for: .editingChanged)
+            searchController.searchBar.text = "Alpha"
+            searchController.searchBar.delegate?.searchBar?(searchController.searchBar, textDidChange: "Alpha")
+            try await settleUI(in: window)
+
+            let visibleFields = findViews(UISearchTextField.self, in: window).filter { !$0.isHidden && $0.alpha > 0.01 }
+            #expect(visibleFields.count == 1)
+            let activeField = try #require(visibleFields.first)
+            let fieldFrame = activeField.convert(activeField.bounds, to: window)
+            #expect(fieldFrame.width > 120 && fieldFrame.height >= 24)
+            #expect(window.bounds.contains(fieldFrame))
+
+            if isPhone, let navBar = findViews(UINavigationBar.self, in: window).first {
+                let navFrame = navBar.convert(navBar.bounds, to: window)
+                #expect(!navFrame.intersects(fieldFrame), "Active search field \(fieldFrame) must not overlap nav bar \(navFrame)")
+            }
+            for scopeBar in findViews(UISegmentedControl.self, in: window) where !scopeBar.isHidden && scopeBar.bounds.width > 0 {
+                let scopeFrame = scopeBar.convert(scopeBar.bounds, to: window)
+                #expect(window.bounds.contains(scopeFrame))
+                #expect(!scopeFrame.intersects(fieldFrame), "Search scopes \(scopeFrame) must not overlap search field \(fieldFrame)")
+            }
+            _ = activeField.resignFirstResponder()
+            searchController.isActive = false
+            try await settleUI(in: window)
+        }
+
+        // 2. Trash scope omits New Note and keeps a well-sized search field.
+        do {
+            let host = UIHostingController(rootView: NavigationStack {
+                NoteListView(scope: .trash, selectedNoteID: .constant(nil), search: NoteSearchState())
+            }.modelContainer(store).environment(SyncMonitor()))
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            try await settleUI(in: window)
+
+            let owner = try #require(controllers(in: host).first { $0.navigationItem.searchController != nil })
+            let items = owner.toolbarItems ?? []
+            #expect(!items.contains { $0.title == "New Note" || $0.accessibilityLabel == "New Note" })
+            let trashField = try #require(findViews(UISearchTextField.self, in: window).first)
+            let trashFieldFrame = trashField.convert(trashField.bounds, to: window)
+            if isPhone {
+                #expect(trashFieldFrame.minY > window.bounds.midY)
+                #expect(trashFieldFrame.width >= 260)
+            } else {
+                #expect(trashFieldFrame.width >= 200)
+            }
+            #expect(window.bounds.contains(trashFieldFrame))
+        }
+
+        // 3. Dark Mode + Accessibility Extra Large Dynamic Type on Sidebar preserves non-overlapping bottom controls without search.
+        do {
+            let host = UIHostingController(rootView: NavigationStack {
+                SidebarView(selection: .constant(.all), asksNewFolder: .constant(false), showsNewNote: true)
+            }.modelContainer(store).environment(SyncMonitor()))
+            host.overrideUserInterfaceStyle = .dark
+            host.traitOverrides.preferredContentSizeCategory = .accessibilityExtraLarge
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            window.overrideUserInterfaceStyle = .dark
+            window.traitOverrides.preferredContentSizeCategory = .accessibilityExtraLarge
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            try await settleUI(in: window)
+
+            let sidebarOwner = try #require(controllers(in: host).first { $0.navigationItem.title == "Notes" })
+            #expect(sidebarOwner.navigationItem.searchController == nil)
+            let bottomControls = findViews(UIControl.self, in: window).filter { ctrl in
+                !ctrl.isHidden && ctrl.bounds.width > 0 && ctrl.convert(ctrl.bounds, to: window).minY > window.bounds.midY
+            }
+            #expect(!bottomControls.isEmpty)
+            for ctrl in bottomControls {
+                #expect(window.bounds.contains(ctrl.convert(ctrl.bounds, to: window)))
+            }
+        }
+
+        // 4. Regular width (iPad): Sidebar has no search bar; middle NoteList owns a single visible search field cleanly.
+        do {
+            let host = UIHostingController(rootView: NavigationSplitView(columnVisibility: .constant(.all)) {
+                SidebarView(selection: .constant(.all), asksNewFolder: .constant(false), showsNewNote: false)
+            } content: {
+                NavigationStack {
+                    NoteListView(scope: .all, selectedNoteID: .constant(nil), search: NoteSearchState())
+                }
+            } detail: {
+                Color.clear
+            }.modelContainer(store).environment(SyncMonitor()))
+            host.traitOverrides.horizontalSizeClass = .regular
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 1366, height: 1024)
+            window.traitOverrides.horizontalSizeClass = .regular
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            try await settleUI(in: window)
+
+            let searchOwners = controllers(in: host).filter { $0.navigationItem.searchController != nil }
+            #expect(searchOwners.count == 1)
+            let owner = try #require(searchOwners.first)
+            let searchController = try #require(owner.navigationItem.searchController)
+            let visibleFields = findViews(UISearchTextField.self, in: window).filter { !$0.isHidden && $0.bounds.width > 0 }
+            #expect(visibleFields.count == 1)
+            if let field = visibleFields.first {
+                let frame = field.convert(field.bounds, to: window)
+                #expect(frame.width >= 150 && frame.height >= 24)
+                #expect(window.bounds.contains(frame))
+            }
+
+            searchController.isActive = true
+            try await settleUI(in: window)
+            let activeFields = findViews(UISearchTextField.self, in: window).filter { !$0.isHidden && $0.bounds.width > 0 }
+            #expect(activeFields.count == 1)
+            if let active = activeFields.first {
+                let frame = active.convert(active.bounds, to: window)
+                #expect(frame.width >= 150 && frame.height >= 24)
+                #expect(window.bounds.contains(frame))
+            }
+            searchController.isActive = false
+            try await settleUI(in: window)
+        }
+
+        // 5. Compact list -> NoteDetail -> Back keeps active search query intact without duplicating or misplacing the search field.
+        if isPhone {
+            let host = UIHostingController(rootView: ContentView().modelContainer(store).environment(SyncMonitor()))
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            try await waitForUIState {
+                window.layoutIfNeeded()
+                return findViews(UICollectionView.self, in: host.view).contains {
+                    $0.numberOfSections > 0 && $0.numberOfItems(inSection: 0) > 0
+                }
+            }
+            let sidebarCollection = try #require(findViews(UICollectionView.self, in: host.view).first)
+            sidebarCollection.delegate?.collectionView?(sidebarCollection, didSelectItemAt: IndexPath(item: 0, section: 0))
+            try await waitForUIState { findNavControllers(in: host).contains { $0.viewControllers.count >= 2 } }
+            try await settleUI(in: window)
+
+            let nav = try #require(findNavControllers(in: host).first { $0.viewControllers.count >= 2 })
+            let listVC = nav.viewControllers[1]
+            let listSearch = try #require(listVC.navigationItem.searchController)
+            let listField = listSearch.searchBar.searchTextField
+            _ = listField.becomeFirstResponder()
+            listSearch.isActive = true
+            listField.text = "Alpha"
+            listField.sendActions(for: .editingChanged)
+            listSearch.searchBar.text = "Alpha"
+            listSearch.searchBar.delegate?.searchBar?(listSearch.searchBar, textDidChange: "Alpha")
+            try await settleUI(in: window)
+
+            let listCollection = try #require(findViews(UICollectionView.self, in: listVC.view).first)
+            try await waitForUIState { listCollection.numberOfSections == 1 && listCollection.numberOfItems(inSection: 0) == 1 }
+            let matchPath = IndexPath(item: 0, section: 0)
+            listCollection.selectItem(at: matchPath, animated: false, scrollPosition: [])
+            listCollection.delegate?.collectionView?(listCollection, didSelectItemAt: matchPath)
+            try await waitForUIState { nav.viewControllers.count >= 3 }
+            try await settleUI(in: window)
+
+            nav.popViewController(animated: true)
+            try await settleUI(in: window)
+            #expect(listVC.navigationItem.searchController?.searchBar.text == "Alpha")
+            let restoredFields = findViews(UISearchTextField.self, in: window).filter { !$0.isHidden && $0.bounds.width > 0 }
+            #expect(restoredFields.count == 1)
+            if let restored = restoredFields.first {
+                let frame = restored.convert(restored.bounds, to: window)
+                #expect(frame.minY > window.bounds.midY || listSearch.isActive)
+                #expect(window.bounds.contains(frame))
+            }
+        }
     }
 
     @Test("Choosing a subfolder never selects its identifier as a note")
@@ -1162,6 +1844,113 @@ extension EditorPresentationTests {
             #expect(abs(presAtDidHide - offsetAtDidHide) < 1.0)
             #expect(abs(tv.contentOffset.y - offsetAtDidHide) < 0.5)
         }
+    }
+
+    @Test("NoteRow folder badge keeps its icon flush with the folder name inside List on iOS")
+    func noteRowFolderLabelHasNoReservedListIconGap() async throws {
+        let store = try NotesStore.makeContainer(inMemory: true)
+        let library = Library(context: store.mainContext)
+        let work = try library.createFolder(named: "Work")
+        let note = library.createNote(body: "# Title\nBody", in: work)
+        try store.mainContext.save()
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive })
+        let root = List {
+            NoteRow(
+                note: note,
+                now: .now,
+                query: "",
+                showsFolder: true,
+                showsPin: false,
+                showsDeletedDate: false
+            )
+            .listRowSeparator(.hidden)
+        }
+        .listStyle(.plain)
+        .modelContainer(store)
+
+        let host = UIHostingController(rootView: root)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
+        window.backgroundColor = .white
+        window.overrideUserInterfaceStyle = .light
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        try await settleUI(in: window)
+        host.view.layoutIfNeeded()
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: window.bounds.size, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let cgImage = try #require(image.cgImage)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: cgImage.width * cgImage.height * 4)
+        let ctx = try #require(CGContext(
+            data: &pixels,
+            width: cgImage.width,
+            height: cgImage.height,
+            bitsPerComponent: 8,
+            bytesPerRow: cgImage.width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+        let snapshot = BitmapSnapshot(width: cgImage.width, height: cgImage.height, pixels: pixels)
+
+        // Find vertical text/icon bands inside the row (rows of dark pixels on white background).
+        func rowHasInk(_ y: Int) -> Bool {
+            (0..<snapshot.width).contains { x in
+                let p = snapshot.pixel(x: x, y: y)
+                return p.0 < 230 || p.1 < 230 || p.2 < 230
+            }
+        }
+        var bands: [ClosedRange<Int>] = []
+        var bandStart: Int?
+        for y in 0..<snapshot.height {
+            if rowHasInk(y) {
+                if bandStart == nil { bandStart = y }
+            } else if let start = bandStart {
+                bands.append(start...(y - 1))
+                bandStart = nil
+            }
+        }
+        if let start = bandStart { bands.append(start...(snapshot.height - 1)) }
+
+        // Title, date+preview, and folder badge form 3 bands; the folder badge is the last band.
+        let folderBand = try #require(bands.last)
+        #expect(bands.count >= 3, "Expected title, preview, and folder badge bands, got \(bands)")
+
+        var xSegments: [ClosedRange<Int>] = []
+        var segStart: Int?
+        for x in 0..<snapshot.width {
+            let colHasInk = folderBand.contains { y in
+                let p = snapshot.pixel(x: x, y: y)
+                return p.0 < 230 || p.1 < 230 || p.2 < 230
+            }
+            if colHasInk {
+                if segStart == nil { segStart = x }
+            } else if let start = segStart {
+                xSegments.append(start...(x - 1))
+                segStart = nil
+            }
+        }
+        if let start = segStart { xSegments.append(start...(snapshot.width - 1)) }
+
+        // First segment is the folder SF Symbol; second segment is "Work".
+        #expect(xSegments.count >= 2, "Expected distinct icon and text segments, got \(xSegments)")
+        let iconSpan = xSegments[0]
+        let textSpan = xSegments[1]
+        let gap = textSpan.lowerBound - iconSpan.upperBound - 1
+        #expect(iconSpan.count >= 8, "Folder icon collapsed: \(iconSpan)")
+        #expect(gap >= 2 && gap <= 8, "Expected flush ~4pt icon-to-title gap, got \(gap)pt (\(xSegments))")
     }
     #endif
 }

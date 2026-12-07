@@ -8,6 +8,7 @@ struct ContentView: View {
     /// Nothing is selected at first. On a one-column layout a selected place opens its notes at once, so the app would not
     /// start on the folder list. `restorePlace()` selects one where the columns show side by side.
     @State private var folderNavigation = FolderNavigation()
+    @State private var search = NoteSearchState()
 
     private var scope: NoteScope? {
         get { folderNavigation.selection }
@@ -74,6 +75,7 @@ struct ContentView: View {
             reconcilesSelection: isOnTop,
             listsSubfolders: horizontalSizeClass == .compact,
             folderPath: folderPath,
+            search: search,
             onWillCreateNote: { settleDraftNote(ifMatching: draft?.id) },
             onCreatedNote: { draft = DraftNote(id: $0, scope: place) }
         )
@@ -102,8 +104,11 @@ struct ContentView: View {
                 asksNewFolder: $asksNewFolder,
                 openNote: openNoteFromSidebar,
                 onWillTrashFolder: { folder in
+                    guard !folder.isDeleted, folder.modelContext != nil else { return }
                     if let draftID = draft?.id,
-                       draftNote(withID: draftID).flatMap(\.folder).map({ $0.id == folder.id || Library.isDescendant($0, of: folder) }) == true,
+                       let noteFolder = draftNote(withID: draftID)?.folder,
+                       !noteFolder.isDeleted, noteFolder.modelContext != nil,
+                       noteFolder.id == folder.id || Library.isDescendant(noteFolder, of: folder),
                        settleDraftNote(ifMatching: draftID),
                        selectedNoteID == draftID {
                         selectedNoteID = nil
@@ -131,6 +136,7 @@ struct ContentView: View {
             NoteListView(
                 scope: scope ?? .all,
                 selectedNoteID: $selectedNoteID,
+                search: search,
                 onWillCreateNote: { settleDraftNote(ifMatching: draft?.id) },
                 onCreatedNote: { draft = DraftNote(id: $0, scope: scope ?? .all) }
             )
@@ -149,7 +155,8 @@ struct ContentView: View {
                         .toolbar {
                             FormattingToolbarContent(commands: nil, isEnabled: false)
                             ToolbarItem(placement: .primaryAction) {
-                                Button("Note", systemImage: "ellipsis.circle") {}.disabled(true)
+                                Menu("Note", systemImage: "ellipsis.circle") {}
+                                    .disabled(true)
                             }
                         }
                         #endif
@@ -159,11 +166,13 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 380, ideal: 560)
         }
         #if os(macOS)
-        .keepsSidebarThroughFullScreen($columnVisibility)
         .focusedSceneValue(\.newNote, NewNoteCommand(isDisabled: hasEmptyNoteInNewNoteTarget, run: createNoteFromMenu))
+        .focusedSceneValue(\.searchNotes, SearchNotesCommand { search.present() })
         #endif
+        .environment(\.windowHorizontalSizeClass, horizontalSizeClass)
         // The File menu's New Folder works even while the sidebar, and its toolbar button, is hidden.
         .focusedSceneValue(\.newFolder, $asksNewFolder)
+        .scenePlaceStorage(scope: scope, selectedNoteID: selectedNoteID, onRestore: restorePlace)
         .onChange(of: asksNewFolder) { if asksNewFolder { newFolderName = "" } }
         .alert("New Folder", isPresented: $asksNewFolder) {
             TextField("Name", text: $newFolderName)
@@ -199,9 +208,6 @@ struct ContentView: View {
             preferredColumn = .detail
             router.didOpen()
         }
-        .background {
-            ScenePlaceStorage(scope: scope, selectedNoteID: selectedNoteID, onRestore: restorePlace)
-        }
         // A window that starts one column wide has no place selected. When it widens (Split View, Stage Manager, rotation)
         // the sidebar would have nothing selected next to the list, so it gets the default place.
         .onChange(of: horizontalSizeClass) {
@@ -209,6 +215,10 @@ struct ContentView: View {
                 folderNavigation.showCurrentFolderAsRoot()
                 if scope == nil { scope = .all }
             }
+        }
+        .onChange(of: folderNavigation.root) { oldRoot, newRoot in
+            guard oldRoot != nil, oldRoot != newRoot else { return }
+            search.dismiss()
         }
         .onChange(of: scope) { oldScope, newScope in
             guard oldScope != nil, oldScope != newScope else { return }
@@ -222,6 +232,9 @@ struct ContentView: View {
             settleDraftNote(ifMatching: oldID)
         }
         .onChange(of: preferredColumn) { oldColumn, newColumn in
+            if horizontalSizeClass == .compact, oldColumn != .sidebar, newColumn == .sidebar {
+                search.dismiss()
+            }
             if horizontalSizeClass == .compact, oldColumn == .detail, newColumn != .detail,
                let draftID = draft?.id, settleDraftNote(ifMatching: draftID), selectedNoteID == draftID {
                 selectedNoteID = nil
@@ -254,6 +267,7 @@ struct ContentView: View {
             }
             try context.save()
             draft = DraftNote(id: note.id, scope: target)
+            search.dismiss()
             scope = target
             selectedNoteID = note.id
             preferredColumn = .detail
@@ -286,17 +300,15 @@ private struct FolderStack<NoteList: View>: View {
 
 /// Persists the active window's folder and note selection in `@SceneStorage` without invalidating `ContentView` on
 /// every selection change during navigation transitions.
-private struct ScenePlaceStorage: View {
+private struct ScenePlaceStorage: ViewModifier {
     @SceneStorage("window.scope") private var storedScope = NoteScope.all.storageKey
     @SceneStorage("window.note") private var storedNoteID = ""
     let scope: NoteScope?
     let selectedNoteID: UUID?
     let onRestore: (NoteScope, UUID?) -> Void
 
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .accessibilityHidden(true)
+    func body(content: Content) -> some View {
+        content
             .task {
                 onRestore(NoteScope(storageKey: storedScope) ?? .all, UUID(uuidString: storedNoteID))
             }
@@ -306,6 +318,16 @@ private struct ScenePlaceStorage: View {
             .onChange(of: selectedNoteID) { _, newNoteID in
                 storedNoteID = newNoteID?.uuidString ?? ""
             }
+    }
+}
+
+private extension View {
+    func scenePlaceStorage(
+        scope: NoteScope?,
+        selectedNoteID: UUID?,
+        onRestore: @escaping (NoteScope, UUID?) -> Void
+    ) -> some View {
+        modifier(ScenePlaceStorage(scope: scope, selectedNoteID: selectedNoteID, onRestore: onRestore))
     }
 }
 
@@ -328,7 +350,17 @@ struct NewNoteCommand {
     let isDisabled: Bool
     let run: () -> Void
 }
+
+/// Action behind macOS `⌘F` (`Search Notes`), opening and focusing the note-list search bar.
+struct SearchNotesCommand {
+    let run: () -> Void
+}
 #endif
+
+extension EnvironmentValues {
+    /// The enclosing window's horizontal size class, preserved inside split-view columns whose own trait reports compact.
+    @Entry var windowHorizontalSizeClass: UserInterfaceSizeClass? = nil
+}
 
 extension FocusedValues {
     /// Set to true to ask for a new top-level folder. Provided by the main window, used by the File menu.
@@ -336,42 +368,7 @@ extension FocusedValues {
     #if os(macOS)
     /// Runs `File > New Note` (`⌘N`) for the focused window.
     @Entry var newNote: NewNoteCommand?
+    /// Opens and focuses the note-list search field (`⌘F`) for the focused window.
+    @Entry var searchNotes: SearchNotesCommand?
     #endif
 }
-
-#if os(macOS)
-import AppKit
-
-private extension View {
-    /// Entering or leaving full screen resizes the window through sizes of its own, and the system opens or closes the
-    /// sidebar to suit them. Whatever the person chose stays: the visibility is noted before the change and put back after.
-    func keepsSidebarThroughFullScreen(_ visibility: Binding<NavigationSplitViewVisibility>) -> some View {
-        modifier(KeepsSidebarThroughFullScreen(visibility: visibility))
-    }
-}
-
-private struct KeepsSidebarThroughFullScreen: ViewModifier {
-    @Binding var visibility: NavigationSplitViewVisibility
-    @State private var chosen: NavigationSplitViewVisibility?
-
-    func body(content: Content) -> some View {
-        content.task {
-            await withTaskGroup(of: Void.self) { group in
-                for name in [NSWindow.willEnterFullScreenNotification, NSWindow.willExitFullScreenNotification] {
-                    group.addTask { @MainActor in
-                        for await _ in NotificationCenter.default.notifications(named: name) { chosen = visibility }
-                    }
-                }
-                for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
-                    group.addTask { @MainActor in
-                        for await _ in NotificationCenter.default.notifications(named: name) {
-                            if let chosen { visibility = chosen }
-                            chosen = nil
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-#endif

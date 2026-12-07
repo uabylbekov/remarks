@@ -2,12 +2,70 @@ import SwiftUI
 import SwiftData
 import RemarksCore
 
+/// Shared search state across the note list and pushed subfolder views so they share one query.
+@Observable
+@MainActor
+final class NoteSearchState {
+    var text = ""
+    private(set) var appliedQuery = ""
+    var searchEverywhere = true
+    var isPresented = false
+    private(set) var focusRequestID = 0
+    private let debouncer: Debouncer
+
+    init(delay: Duration = .milliseconds(200)) {
+        self.debouncer = Debouncer(delay: delay)
+    }
+
+    var isSearching: Bool {
+        !NoteSearch.words(in: appliedQuery).isEmpty
+    }
+
+    /// Typing updates the field immediately and updates `appliedQuery` after typing pauses; clearing applies at once.
+    var searchField: Binding<String> {
+        Binding(
+            get: { self.text },
+            set: { newValue in
+                self.setText(newValue)
+            }
+        )
+    }
+
+    func setText(_ newValue: String) {
+        text = newValue
+        guard !newValue.isEmpty else {
+            debouncer.cancel()
+            appliedQuery = ""
+            return
+        }
+        debouncer.schedule { [weak self] in
+            self?.appliedQuery = newValue
+        }
+    }
+
+    func present() {
+        isPresented = true
+        focusRequestID += 1
+    }
+
+    func dismiss() {
+        isPresented = false
+        clear()
+    }
+
+    func clear() {
+        debouncer.cancel()
+        text = ""
+        appliedQuery = ""
+    }
+}
+
 /// The middle column: the notes in the selected place, with search (Spec 04).
-/// This view owns the search field and the shared folder/tag queries. The notes themselves are loaded by
-/// `NoteResultsList`, which builds its `@Query` descriptors when it is created.
+/// This view owns the shared folder/tag queries and reads the shared search state when provided.
+/// The notes themselves are loaded by `NoteResultsList`, which builds its `@Query` descriptors when it is created.
 ///
 /// The field shows what is typed at once, but the list follows a moment after typing stops (`appliedQuery`). This view
-/// never reads `searchText` while it builds its body, so a keystroke does not rebuild the list or its queries, and a long
+/// never reads `search.text` while it builds its body, so a keystroke does not rebuild the list or its queries, and a long
 /// library is not searched for every letter.
 struct NoteListView: View {
     let scope: NoteScope
@@ -20,15 +78,17 @@ struct NoteListView: View {
     var listsSubfolders = false
     /// The content column owns folder pushes; note selection belongs to the split view.
     var folderPath: Binding<[FolderLink]>?
+    var search: NoteSearchState? = nil
     var onWillCreateNote: () -> Void = {}
     var onCreatedNote: (UUID) -> Void = { _ in }
 
     @Query private var folders: [Folder]
     @Query(sort: \Tag.name) private var tags: [Tag]
-    @State private var searchText = ""
-    @State private var appliedQuery = ""
-    @State private var queryDebouncer = Debouncer(delay: .milliseconds(200))
-    @State private var searchEverywhere = true
+    @State private var ownedSearch = NoteSearchState()
+
+    private var activeSearch: NoteSearchState {
+        search ?? ownedSearch
+    }
 
     private var liveFolders: [Folder] {
         folders.filter { !$0.isDeleted && $0.modelContext != nil }
@@ -43,32 +103,6 @@ struct NoteListView: View {
         Folder.subfolders(for: scope, in: liveFolders).map {
             SubfolderItem(id: $0.id, name: $0.displayName, noteCount: $0.activeNoteCount)
         }
-    }
-
-    private var isSearching: Bool {
-        !NoteSearch.words(in: appliedQuery).isEmpty
-    }
-
-    /// The search field. Typing updates the field now and the list after a pause; clearing the field updates both now.
-    private var searchField: Binding<String> {
-        Binding(
-            get: { searchText },
-            set: { newValue in
-                searchText = newValue
-                guard !newValue.isEmpty else {
-                    queryDebouncer.cancel()
-                    appliedQuery = ""
-                    return
-                }
-                queryDebouncer.schedule { appliedQuery = newValue }
-            }
-        )
-    }
-
-    private func clearSearch() {
-        queryDebouncer.cancel()
-        searchText = ""
-        appliedQuery = ""
     }
 
     private var title: Text {
@@ -100,6 +134,7 @@ struct NoteListView: View {
     }
 
     var body: some View {
+        let currentSearch = activeSearch
         NoteResultsList(
             scope: scope,
             selectedNoteID: $selectedNoteID,
@@ -107,19 +142,27 @@ struct NoteListView: View {
             listsSubfolders: listsSubfolders,
             title: title,
             hasDeletedFolders: liveFolders.contains { $0.deletedAt != nil },
-            searchField: searchField,
-            query: appliedQuery,
-            clearSearch: clearSearch,
-            isSearching: isSearching,
-            searchEverywhere: $searchEverywhere,
+            searchField: currentSearch.searchField,
+            query: currentSearch.appliedQuery,
+            clearSearch: { currentSearch.clear() },
+            presentSearch: { currentSearch.present() },
+            dismissSearch: { currentSearch.dismiss() },
+            isSearchPresented: Bindable(currentSearch).isPresented,
+            searchFocusRequestID: currentSearch.focusRequestID,
+            isSearching: currentSearch.isSearching,
+            searchEverywhere: Bindable(currentSearch).searchEverywhere,
             showsSearchScopes: showsSearchScopes,
-            widenedToAllNotes: searchEverywhere && isSearching,
+            widenedToAllNotes: currentSearch.searchEverywhere && currentSearch.isSearching,
             onWillCreateNote: onWillCreateNote,
             onCreatedNote: onCreatedNote,
             subfolders: subfolderItems,
             folderPath: folderPath
         )
-        .onChange(of: scope) { clearSearch() }
+        .onChange(of: scope) {
+            if search == nil {
+                ownedSearch.dismiss()
+            }
+        }
     }
 
 }
@@ -174,6 +217,10 @@ private struct NoteResultsList: View {
     /// The search the list shows, which follows the field a moment after typing stops.
     let searchText: String
     let clearSearch: () -> Void
+    let presentSearch: () -> Void
+    let dismissSearch: () -> Void
+    @Binding var isSearchPresented: Bool
+    let searchFocusRequestID: Int
     let isSearching: Bool
     @Binding var searchEverywhere: Bool
     let showsSearchScopes: Bool
@@ -185,16 +232,29 @@ private struct NoteResultsList: View {
     @Environment(\.modelContext) private var context
     @Environment(\.calendar) private var calendar
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.windowHorizontalSizeClass) private var windowHorizontalSizeClass
+
+    private var usesCompactBars: Bool {
+        (windowHorizontalSizeClass ?? horizontalSizeClass) == .compact
+    }
+
+    private var searchFieldPlacement: SearchFieldPlacement {
+        usesCompactBars ? .automatic : .navigationBarDrawer(displayMode: .always)
+    }
+    #endif
     @Query private var pinned: [Note]
     @Query private var unpinned: [Note]
     @Query private var untitled: [Note]
-    @State private var tagTarget: Note?
+    @State private var tagTargetNoteID: UUID?
     @State private var exportRequest: NoteExportRequest?
     @State private var confirmsEmptyTrash = false
     @State private var errorMessage: String?
     @State private var now = Date.now
     #if os(macOS)
     @State private var deleteForeverNoteID: UUID?
+    @FocusState private var isMacSearchFocused: Bool
     #endif
 
     private var library: Library { Library(context: context) }
@@ -221,6 +281,10 @@ private struct NoteResultsList: View {
         searchField: Binding<String>,
         query: String,
         clearSearch: @escaping () -> Void,
+        presentSearch: @escaping () -> Void,
+        dismissSearch: @escaping () -> Void,
+        isSearchPresented: Binding<Bool>,
+        searchFocusRequestID: Int,
         isSearching: Bool,
         searchEverywhere: Binding<Bool>,
         showsSearchScopes: Bool,
@@ -239,6 +303,10 @@ private struct NoteResultsList: View {
         self.searchField = searchField
         self.searchText = query
         self.clearSearch = clearSearch
+        self.presentSearch = presentSearch
+        self.dismissSearch = dismissSearch
+        self._isSearchPresented = isSearchPresented
+        self.searchFocusRequestID = searchFocusRequestID
         self.isSearching = isSearching
         self._searchEverywhere = searchEverywhere
         self.showsSearchScopes = showsSearchScopes
@@ -392,21 +460,41 @@ private struct NoteResultsList: View {
         #if os(macOS)
         // As in Apple Notes, the title carries the number of notes under it.
         .navigationSubtitle(Text("^[\(results.count) note](inflect: true)"))
-        #endif
-        #if os(iOS)
-        .searchable(text: searchField, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search notes")
+        .safeAreaBar(edge: .top) {
+            if isSearchPresented || isSearching {
+                MacNoteSearchBar(
+                    text: searchField,
+                    searchEverywhere: $searchEverywhere,
+                    showsSearchScopes: showsSearchScopes,
+                    scopeTitle: title,
+                    focus: $isMacSearchFocused,
+                    onClear: clearSearch,
+                    onClose: {
+                        isMacSearchFocused = false
+                        dismissSearch()
+                    }
+                )
+            }
+        }
+        .focusedSceneValue(\.searchNotes, SearchNotesCommand(run: presentSearch))
+        .onChange(of: searchFocusRequestID) {
+            guard isSearchPresented else { return }
+            Task { @MainActor in isMacSearchFocused = true }
+        }
+        .onChange(of: scope) {
+            isMacSearchFocused = false
+            isSearchPresented = false
+        }
         #else
-        .searchable(text: searchField, prompt: "Search notes")
-        #endif
-        #if os(iOS)
-        .searchPresentationToolbarBehavior(.avoidHidingContent)
-        #endif
+        .searchable(text: searchField, placement: searchFieldPlacement, prompt: "Search notes")
         .searchScopes($searchEverywhere) {
             if showsSearchScopes {
                 Text("All Notes").tag(true)
                 title.tag(false)
             }
         }
+        .searchPresentationToolbarBehavior(usesCompactBars ? .automatic : .avoidHidingContent)
+        #endif
         .toolbar {
             if scope == .trash {
                 ToolbarItem(placement: .primaryAction) {
@@ -440,8 +528,32 @@ private struct NoteResultsList: View {
                 }
                 #endif
             }
+            #if os(macOS)
+            // Keep macOS search scoped inside the note-list column rather than expanding the trailing window toolbar.
+            ToolbarItem(placement: .primaryAction) {
+                Toggle(isOn: Binding(
+                    get: { isSearchPresented || isSearching },
+                    set: { active in
+                        if active {
+                            presentSearch()
+                        } else {
+                            isMacSearchFocused = false
+                            dismissSearch()
+                        }
+                    }
+                )) {
+                    Label("Search Notes", systemImage: "magnifyingglass")
+                }
+                .help("Search Notes")
+            }
+            #endif
             #if os(iOS)
-            ToolbarSpacer(.flexible, placement: .bottomBar)
+            if usesCompactBars {
+                DefaultToolbarItem(kind: .search, placement: .bottomBar)
+            }
+            if usesCompactBars || scope != .trash {
+                ToolbarSpacer(.flexible, placement: .bottomBar)
+            }
             if scope != .trash {
                 ToolbarItem(placement: .bottomBar) {
                     Button("New Note", systemImage: "square.and.pencil", action: addNote)
@@ -452,7 +564,7 @@ private struct NoteResultsList: View {
             #endif
         }
         .overlay { NoteListEmptyState(isEmpty: results.isEmpty && !showsSubfolders, isSearching: isSearching, searchText: searchText, scope: scope) }
-        .newTagPrompt(for: $tagTarget)
+        .newTagPrompt(for: $tagTargetNoteID)
         .noteExport(for: $exportRequest)
         .alert("Unable to Complete Action", item: $errorMessage) { _ in
             Button("OK", role: .cancel) {}
@@ -561,8 +673,14 @@ private struct NoteResultsList: View {
                     selectedNoteID = nil
                 }
             },
-            onNewTag: { tagTarget = $0 },
-            onExport: { exportRequest = NoteExportRequest(note: $0, format: $1) },
+            onNewTag: { note in
+                guard !note.isDeleted, note.modelContext != nil else { return }
+                tagTargetNoteID = note.id
+            },
+            onExport: { note, format in
+                guard !note.isDeleted, note.modelContext != nil else { return }
+                exportRequest = NoteExportRequest(noteID: note.id, format: format)
+            },
             onError: { errorMessage = $0 }
         )
     }
@@ -579,7 +697,10 @@ private struct NoteResultsList: View {
             try context.save()
             onCreatedNote(note.id)
             // A new empty note cannot match an active text search.
-            clearSearch()
+            #if os(macOS)
+            isMacSearchFocused = false
+            #endif
+            dismissSearch()
             selectedNoteID = note.id
         } catch {
             context.rollback()
@@ -606,6 +727,66 @@ private struct NoteResultsList: View {
 }
 
 #if os(macOS)
+private struct MacNoteSearchBar: View {
+    @Binding var text: String
+    @Binding var searchEverywhere: Bool
+    let showsSearchScopes: Bool
+    let scopeTitle: Text
+    var focus: FocusState<Bool>.Binding
+    let onClear: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField("Search notes", text: $text)
+                    .textFieldStyle(.plain)
+                    .focused(focus)
+                    .onAppear {
+                        Task { @MainActor in focus.wrappedValue = true }
+                    }
+                    .onExitCommand(perform: onClose)
+                if !text.isEmpty {
+                    Button("Clear search", systemImage: "xmark.circle.fill") {
+                        onClear()
+                        focus.wrappedValue = true
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.fill.tertiary, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(.quaternary)
+            }
+
+            if showsSearchScopes {
+                Picker("Search Scope", selection: $searchEverywhere) {
+                    Text("All Notes")
+                        .lineLimit(1)
+                        .tag(true)
+                    scopeTitle
+                        .lineLimit(1)
+                        .tag(false)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(minWidth: 0, maxWidth: .infinity)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+    }
+}
+
 private enum NoteListHeading: Hashable {
     case pinned
     case date(NoteDateGroup)
