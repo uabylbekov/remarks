@@ -14,11 +14,6 @@ private struct FolderHierarchyKey: Equatable {
     let parentID: UUID?
 }
 
-private struct ScopeCounts: Equatable {
-    var all = 0
-    var unfiled = 0
-}
-
 private struct FolderDeletionTarget: Identifiable {
     let id: UUID
     let name: String
@@ -63,19 +58,37 @@ struct SidebarView: View {
         )
     }
 
+    static var allNotesDescriptor: FetchDescriptor<Note> {
+        var descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.deletedAt == nil })
+        descriptor.propertiesToFetch = [\.id]
+        return descriptor
+    }
+
+    static var unfiledNotesDescriptor: FetchDescriptor<Note> {
+        var descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.deletedAt == nil && $0.folder == nil })
+        descriptor.propertiesToFetch = [\.id]
+        return descriptor
+    }
+
+    static var deletedNotesDescriptor: FetchDescriptor<Note> {
+        var descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.deletedAt != nil })
+        descriptor.propertiesToFetch = [\.id]
+        return descriptor
+    }
+
     @Environment(\.modelContext) private var context
     @Query(filter: #Predicate<Folder> { $0.deletedAt == nil }, sort: \Folder.sortIndex)
     private var activeFolders: [Folder]
     @Query(sort: \Tag.name) private var tags: [Tag]
-    @Query(filter: #Predicate<Note> { $0.deletedAt != nil })
-    private var deletedNotes: [Note]
+    @Query(Self.allNotesDescriptor) private var allNotes: [Note]
+    @Query(Self.unfiledNotesDescriptor) private var unfiledNotes: [Note]
+    @Query(Self.deletedNotesDescriptor) private var deletedNotes: [Note]
     @State private var prompt: NamePrompt?
     @State private var promptText = ""
     #if os(macOS)
     @State private var folderToDelete: FolderDeletionTarget?
     @State private var tagToDelete: TagDeletionTarget?
     #endif
-    @State private var counts = ScopeCounts()
     @State private var errorMessage: String?
     @SceneStorage("sidebar.showsFolders") private var showsFoldersSection = true
     @SceneStorage("sidebar.showsTags") private var showsTagsSection = true
@@ -96,6 +109,14 @@ struct SidebarView: View {
         tags.filter { !$0.isDeleted && $0.modelContext != nil }
     }
 
+    private var liveNoteCount: Int {
+        allNotes.filter { !$0.isDeleted && $0.modelContext != nil }.count
+    }
+
+    private var unfiledNoteCount: Int {
+        unfiledNotes.filter { !$0.isDeleted && $0.modelContext != nil }.count
+    }
+
     private var deletedNoteCount: Int {
         deletedNotes.filter { !$0.isDeleted && $0.modelContext != nil }.count
     }
@@ -105,7 +126,7 @@ struct SidebarView: View {
     }
 
     private var folderHierarchy: [FolderHierarchyKey] {
-        liveFolders.map { FolderHierarchyKey(id: $0.id, parentID: $0.parent?.id) }
+        liveFolders.map { FolderHierarchyKey(id: $0.id, parentID: $0.liveParent?.id) }
     }
 
     private var expandedFolderIDs: Set<UUID> {
@@ -119,11 +140,12 @@ struct SidebarView: View {
             // that is followed by `.badge` loses its implicit selection value, so choosing it selected nothing.)
             Section {
                 Label("All Notes", systemImage: "square.stack")
-                    .badge(counts.all)
+                    .badge(liveNoteCount)
+                    .sidebarRowMetrics()
                     .tag(NoteScope.all)
 
                 Label("Unfiled", systemImage: "tray")
-                    .badge(counts.unfiled)
+                    .badge(unfiledNoteCount)
                     .noteDropTarget { moveNotes($0, to: nil) }
                     .tag(NoteScope.unfiled)
             }
@@ -161,12 +183,6 @@ struct SidebarView: View {
                     .badge(deletedNoteCount)
                     .noteDropTarget { trashNotes($0) }
                     .tag(NoteScope.trash)
-            }
-        }
-        .task {
-            refreshCounts()
-            for await _ in NotificationCenter.default.notifications(named: ModelContext.didSave) {
-                refreshCounts()
             }
         }
         .onChange(of: selection, initial: true) { revealSelection() }
@@ -208,10 +224,10 @@ struct SidebarView: View {
                 Label("New Folder", systemImage: "folder.badge.plus")
                     .labelStyle(.iconOnly)
                     .font(.title3)
-                    .frame(width: 28, height: 28)
             }
             .buttonStyle(.glass)
             .buttonBorderShape(.circle)
+            .controlSize(.large)
             .help("New Folder")
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
@@ -298,23 +314,13 @@ struct SidebarView: View {
     }
 
     private func movableDestinations(for folder: Folder) -> [Folder] {
-        liveFolders
-            .filter { $0.id != folder.parent?.id && canMove(folder, to: $0) }
+        let currentParentID = folder.liveParent?.id
+        return liveFolders
+            .filter { $0.id != currentParentID && canMove(folder, to: $0) }
             // `path` walks up the tree, so it is read once per folder, not on every comparison.
             .map { (folder: $0, path: $0.path) }
             .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
             .map(\.folder)
-    }
-
-    // MARK: Counts
-
-    private func refreshCounts() {
-        let all = (try? context.fetchCount(FetchDescriptor<Note>(predicate: #Predicate { $0.deletedAt == nil }))) ?? counts.all
-        let unfiled = (try? context.fetchCount(FetchDescriptor<Note>(predicate: #Predicate { $0.deletedAt == nil && $0.folder == nil }))) ?? counts.unfiled
-        let updated = ScopeCounts(all: all, unfiled: unfiled)
-        if updated != counts {
-            counts = updated
-        }
     }
 
     // MARK: Expanded State
@@ -441,7 +447,7 @@ struct SidebarView: View {
         let movedIDs = Set(moved.map(\.id))
         guard let lastMoved = ordered.lastIndex(where: { movedIDs.contains($0.id) }) else { return }
         let following = ordered.dropFirst(lastMoved + 1).first
-        moveFolders(moved.map(\.id), to: moved.first?.parent, before: following)
+        moveFolders(moved.map(\.id), to: moved.first?.liveParent, before: following)
     }
 
     private func moveFolders(_ ids: [UUID], to parent: Folder?, before sibling: Folder?) {
@@ -509,18 +515,23 @@ struct SidebarView: View {
     }
 
     private func askNewSubfolder(in parent: Folder) {
+        guard !parent.isDeleted, parent.modelContext != nil else { return }
+        let parentID = parent.id
         ask("New Subfolder", confirm: "Create") { name in
-            let folder = try library.createFolder(named: name, in: parent)
+            guard let target = folder(withID: parentID) else { return }
+            let folder = try library.createFolder(named: name, in: target)
             showsFoldersSection = true
-            setFolderExpanded(parent.id, isExpanded: true)
+            setFolderExpanded(target.id, isExpanded: true)
             selection = .folder(folder.id)
         }
     }
 
     private func askRename(_ folder: Folder) {
         guard !folder.isDeleted, folder.modelContext != nil else { return }
+        let folderID = folder.id
         ask("Rename Folder", initial: folder.name, confirm: "Rename") { name in
-            try library.rename(folder, to: name)
+            guard let target = self.folder(withID: folderID) else { return }
+            try library.rename(target, to: name)
         }
     }
 
@@ -528,7 +539,8 @@ struct SidebarView: View {
         guard !tag.isDeleted, tag.modelContext != nil else { return }
         let previousID = tag.id
         ask("Rename Tag", initial: tag.name, confirm: "Rename") { name in
-            let result = try library.rename(tag, to: name)
+            guard let target = liveTags.first(where: { $0.id == previousID }) else { return }
+            let result = try library.rename(target, to: name)
             if selection == .tag(previousID) {
                 selection = .tag(result.id)
             }
@@ -601,34 +613,40 @@ private struct FolderMenu: View {
     let onMoveToParent: (Folder?) -> Void
     let onDelete: () -> Void
 
+    private var parentFolder: Folder? {
+        folder.liveParent
+    }
+
     private var canMoveAnywhere: Bool {
-        folder.parent != nil || !movableDestinations.isEmpty
+        parentFolder != nil || !movableDestinations.isEmpty
     }
 
     var body: some View {
-        Button("New Subfolder", systemImage: "folder.badge.plus", action: onNewSubfolder)
-        Button("Rename", systemImage: "pencil", action: onRename)
-        if canMoveAnywhere {
-            Menu("Move to", systemImage: "folder") {
-                if folder.parent != nil {
-                    Button("Top Level", systemImage: "arrow.up.to.line") {
-                        onMoveToParent(nil)
+        if !folder.isDeleted, folder.modelContext != nil {
+            Button("New Subfolder", systemImage: "folder.badge.plus", action: onNewSubfolder)
+            Button("Rename", systemImage: "pencil", action: onRename)
+            if canMoveAnywhere {
+                Menu("Move to", systemImage: "folder") {
+                    if parentFolder != nil {
+                        Button("Top Level", systemImage: "arrow.up.to.line") {
+                            onMoveToParent(nil)
+                        }
+                        if !movableDestinations.isEmpty {
+                            Divider()
+                        }
                     }
-                    if !movableDestinations.isEmpty {
-                        Divider()
-                    }
-                }
-                ForEach(movableDestinations, id: \.persistentModelID) { destination in
-                    Button {
-                        onMoveToParent(destination)
-                    } label: {
-                        Text(verbatim: destination.path)
+                    ForEach(movableDestinations, id: \.persistentModelID) { destination in
+                        Button {
+                            onMoveToParent(destination)
+                        } label: {
+                            Text(verbatim: destination.path)
+                        }
                     }
                 }
             }
+            Divider()
+            Button("Delete", systemImage: "trash", role: .destructive, action: onDelete)
         }
-        Divider()
-        Button("Delete", systemImage: "trash", role: .destructive, action: onDelete)
     }
 }
 
@@ -680,9 +698,7 @@ private struct NoteDropTarget: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            #if os(macOS)
-            .padding(.vertical, 4)
-            #endif
+            .sidebarRowPadding()
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(.rect)
             .dropDestination(for: NoteReference.self) { references, _ in
@@ -690,14 +706,32 @@ private struct NoteDropTarget: ViewModifier {
             } isTargeted: { targeted in
                 isTargeted = targeted
             }
-            #if os(macOS)
-            .listRowInsets(.vertical, 0)
-            #endif
+            .sidebarRowInsets()
             .listRowBackground(isTargeted ? Color.accentColor.opacity(contrast == .increased ? 0.30 : 0.18) : nil)
     }
 }
 
 private extension View {
+    func sidebarRowPadding() -> some View {
+        #if os(macOS)
+        padding(.vertical, 4)
+        #else
+        self
+        #endif
+    }
+
+    func sidebarRowInsets() -> some View {
+        #if os(macOS)
+        listRowInsets(.vertical, 0)
+        #else
+        self
+        #endif
+    }
+
+    func sidebarRowMetrics() -> some View {
+        sidebarRowPadding().sidebarRowInsets()
+    }
+
     func noteDropTarget(onDrop: @escaping ([NoteReference]) -> Bool) -> some View {
         modifier(NoteDropTarget(onDrop: onDrop))
     }

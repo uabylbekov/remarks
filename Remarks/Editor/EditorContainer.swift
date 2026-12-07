@@ -10,7 +10,7 @@ struct EditorContainer: View {
     var onDelete: () -> Void = {}
     @Environment(\.modelContext) private var context
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @State private var tagTarget: Note?
+    @State private var tagTargetNoteID: UUID?
     @State private var exportRequest: NoteExportRequest?
     @State private var deleteForeverNoteID: UUID?
     @State private var previewURL: URL?
@@ -66,8 +66,14 @@ struct EditorContainer: View {
                 Menu("Note", systemImage: "ellipsis.circle") {
                     NoteActionsMenu(
                         note: note,
-                        onNewTag: { tagTarget = note },
-                        onExport: { exportRequest = NoteExportRequest(note: note, format: $0) },
+                        onNewTag: {
+                            guard isLiveNote else { return }
+                            tagTargetNoteID = note.id
+                        },
+                        onExport: {
+                            guard isLiveNote else { return }
+                            exportRequest = NoteExportRequest(noteID: note.id, format: $0)
+                        },
                         onDeleteForever: {
                             guard isLiveNote else { return }
                             deleteForeverNoteID = note.id
@@ -85,7 +91,7 @@ struct EditorContainer: View {
         #endif
         .focusedSceneValue(\.editorCommands, commands)
         .attachmentPickers(for: note, commands: commands)
-        .newTagPrompt(for: $tagTarget)
+        .newTagPrompt(for: $tagTargetNoteID)
         .noteExport(for: $exportRequest)
         .onDisappear {
             previewTask?.cancel()
